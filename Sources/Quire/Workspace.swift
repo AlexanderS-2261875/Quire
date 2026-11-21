@@ -1,0 +1,548 @@
+import SwiftUI
+import AppKit
+
+/// Everything one open document needs beyond its text: typesetting, the PDF, and the AI features.
+@Observable
+final class Workspace {
+    var fileURL: URL?
+    let untitledID = UUID()
+    private(set) weak var editor: LaTeXTextView?
+    private(set) var text = ""
+    private var version = 0
+
+    init(fileURL: URL?) { self.fileURL = fileURL }
+
+    // MARK: Editor wiring
+
+    func attach(_ tv: LaTeXTextView) {
+        editor = tv
+        text = tv.string
+        tv.labelProvider = { [weak self] in self?.labels ?? [] }
+        tv.citationProvider = { [weak self] in self?.citationKeys() ?? [] }
+        tv.onEscape = { [weak self] in
+            guard let self else { return false }
+            if inline != nil { discardInline(); return true }
+            if showInlineBar { showInlineBar = false; return true }
+            return false
+        }
+        compile()
+        DebugSnapshot.demo(self)
+    }
+
+    func textDidChange() {
+        guard let editor else { return }
+        text = editor.string
+        version += 1
+        if !findings.isEmpty { refreshMarks() }
+        scheduleAutoCompile()
+        scheduleGhostCompletion()
+    }
+
+    func selectionDidChange() {
+        let sel = editor?.selectedRange() ?? NSRange()
+        hasSelection = sel.length > 0
+    }
+
+    var hasSelection = false
+
+    var selectedText: String {
+        guard let e = editor else { return "" }
+        return (e.string as NSString).substring(with: e.selectedRange())
+    }
+
+    var fileName: String { fileURL?.lastPathComponent ?? "Untitled.tex" }
+
+    // MARK: Structure
+
+    struct Heading: Identifiable, Hashable {
+        let id = UUID()
+        var level: Int
+        var title: String
+        var line: Int
+    }
+
+    var outline: [Heading] {
+        let levels = ["part": 0, "chapter": 1, "section": 2, "subsection": 3, "subsubsection": 4]
+        var out: [Heading] = []
+        var line = 0
+        for l in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            line += 1
+            let t = l.trimmingCharacters(in: .whitespaces)
+            guard t.hasPrefix("\\"), let m = t.range(of: #"^\\(part|chapter|section|subsection|subsubsection)\*?\{(.*)\}"#,
+                                                    options: .regularExpression) else { continue }
+            let cmd = t[m].dropFirst().prefix { $0.isLetter }
+            var title = String(t[m].drop { $0 != "{" }.dropFirst().dropLast())
+            if let close = title.firstIndex(of: "}"), !title.contains("{") { title = String(title[..<close]) }
+            out.append(Heading(level: levels[String(cmd)] ?? 2, title: title, line: line))
+        }
+        return out
+    }
+
+    var labels: [String] { matches(#"\\label\{([^}]+)\}"#, in: text) }
+
+    private func matches(_ pattern: String, in s: String) -> [String] {
+        let re = try! NSRegularExpression(pattern: pattern)
+        return re.matches(in: s, range: NSRange(s.startIndex..., in: s)).compactMap {
+            Range($0.range(at: 1), in: s).map { String(s[$0]) }
+        }
+    }
+
+    /// Keys from \bibitem and from the .bib files the document names.
+    func citationKeys() -> [String] {
+        var keys = matches(#"\\bibitem(?:\[[^\]]*\])?\{([^}]+)\}"#, in: text)
+        guard let dir = fileURL?.deletingLastPathComponent() else { return keys }
+        var bibs = matches(#"\\addbibresource\{([^}]+)\}"#, in: text)
+        for list in matches(#"\\bibliography\{([^}]+)\}"#, in: text) {
+            bibs += list.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        }
+        for b in bibs {
+            let url = dir.appendingPathComponent(b.hasSuffix(".bib") ? b : b + ".bib")
+            if let s = try? String(contentsOf: url, encoding: .utf8) { keys += matches(#"@\w+\s*\{\s*([^,\s]+)\s*,"#, in: s) }
+        }
+        return keys
+    }
+
+    var wordCount: Int {
+        var s = text
+        if let r = s.range(of: "\\begin{document}") { s = String(s[r.upperBound...]) }
+        s = s.replacingOccurrences(of: #"(?<!\\)%.*"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\$[^$]*\$"#, with: " x ", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\\(begin|end|label|ref|eqref|cite\w*|usepackage|includegraphics)(\[[^\]]*\])?\{[^}]*\}"#,
+                                   with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\\[a-zA-Z@]+\*?"#, with: " ", options: .regularExpression)
+        return s.split { !$0.isLetter && !$0.isNumber && $0 != "'" && $0 != "-" }.count
+    }
+
+    // MARK: Typesetting
+
+    let compiler = Compiler()
+    var isCompiling = false
+    var result: CompileResult?
+    var pdfURL: URL?
+    var pdfVersion = 0
+    var showLog = false
+    private var compiledSource: URL?
+    private var autoCompileTask: Task<Void, Never>?
+
+    var engine: Engine {
+        if let m = text.range(of: #"%\s*!T[eE]X\s+(TS-)?program\s*=\s*(\w+)"#, options: .regularExpression) {
+            let name = text[m].split(separator: "=").last?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+            if let e = Engine(rawValue: name) { return e }
+        }
+        if text.contains("\\usepackage{fontspec}") || text.contains("\\usepackage{unicode-math}") {
+            return engineOverride ?? .xelatex
+        }
+        return engineOverride ?? Engine(rawValue: UserDefaults.standard.string(forKey: "engine") ?? "") ?? .pdflatex
+    }
+    var engineOverride: Engine?
+
+    /// `% !TEX root = main.tex`: this file is part of a bigger document.
+    var rootFile: URL? {
+        guard let dir = fileURL?.deletingLastPathComponent(),
+              let m = text.range(of: #"%\s*!T[eE]X\s+root\s*=\s*(.+)"#, options: .regularExpression) else { return nil }
+        let name = text[m].split(separator: "=", maxSplits: 1).last?.trimmingCharacters(in: .whitespaces) ?? ""
+        return name.isEmpty ? nil : dir.appendingPathComponent(name).standardizedFileURL
+    }
+
+    private func scheduleAutoCompile() {
+        autoCompileTask?.cancel()
+        guard UserDefaults.standard.object(forKey: "autoCompile") as? Bool ?? true else { return }
+        autoCompileTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.2))
+            guard !Task.isCancelled else { return }
+            self?.compile()
+        }
+    }
+
+    func compile() {
+        autoCompileTask?.cancel()
+        let root = rootFile
+        if let root, let fileURL, let doc = NSDocumentController.shared.document(for: fileURL), doc.isDocumentEdited {
+            // the main file reads this one from disk: save it first
+            doc.save(to: fileURL, ofType: doc.fileType ?? "org.tug.tex", for: .saveOperation) { [weak self] _ in
+                self?.runCompile(root: root)
+            }
+            return
+        }
+        runCompile(root: root)
+    }
+
+    private var compileGeneration = 0
+
+    private func runCompile(root: URL?) {
+        let snapshot = editor?.string ?? text
+        let engine = self.engine
+        isCompiling = true
+        compileGeneration += 1
+        let generation = compileGeneration
+        Task {
+            var r = await compiler.compile(text: snapshot, fileURL: fileURL, untitledID: untitledID,
+                                           engine: engine, rootOnDisk: root)
+            // a newer run replaced this one
+            guard generation == compileGeneration else { return }
+            isCompiling = false
+            r.issues = r.issues.map(locate)
+            result = r
+            compiledSource = root ?? Compiler.cacheDir(for: fileURL, untitledID: untitledID)
+                .appendingPathComponent("\(fileURL?.deletingPathExtension().lastPathComponent ?? "untitled").tex")
+            if let pdf = r.pdfURL {
+                pdfURL = pdf
+                pdfVersion += 1
+                copyPDFBesideSource(pdf, root: root)
+            }
+            (editor?.enclosingScrollView?.verticalRulerView as? LineNumberRuler)?.errorLines =
+                Set(r.issues.filter { $0.kind == .error && $0.inCurrentFile }.compactMap(\.line))
+        }
+    }
+
+    /// Finds the line of an error TeX reported without one, from the source it quoted.
+    private func locate(_ issue: Issue) -> Issue {
+        guard issue.line == nil, let ex = issue.excerpt else { return issue }
+        // TeX prints tokens with spaces after control words: match loosely on the first few tokens
+        let tokens = ex.replacingOccurrences(of: "\\par", with: " ").split(whereSeparator: \.isWhitespace).prefix(4)
+            .map { NSRegularExpression.escapedPattern(for: String($0)) }
+        guard !tokens.isEmpty, let re = try? NSRegularExpression(pattern: tokens.joined(separator: #"\s*"#)) else { return issue }
+        let s = editor?.string ?? text
+        guard let m = re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)), let r = Range(m.range, in: s) else { return issue }
+        var i = issue
+        i.line = s[..<r.lowerBound].reduce(1) { $1 == "\n" ? $0 + 1 : $0 }
+        return i
+    }
+
+    private func copyPDFBesideSource(_ pdf: URL, root: URL?) {
+        guard UserDefaults.standard.object(forKey: "copyPDF") as? Bool ?? true,
+              let src = root ?? fileURL else { return }
+        let dest = src.deletingPathExtension().appendingPathExtension("pdf")
+        let fm = FileManager.default
+        try? fm.removeItem(at: dest)
+        try? fm.copyItem(at: pdf, to: dest)
+    }
+
+    var errorCount: Int { result?.issues.filter { $0.kind == .error }.count ?? 0 }
+    var warningCount: Int { result?.issues.filter { $0.kind != .error }.count ?? 0 }
+
+    // MARK: SyncTeX
+
+    struct PDFTarget: Equatable { var spot: SyncTeX.PDFSpot; var token = UUID()
+        static func == (a: PDFTarget, b: PDFTarget) -> Bool { a.token == b.token } }
+    var pdfTarget: PDFTarget?
+
+    func showInPDF() {
+        guard let pdf = pdfURL, let editor else { return }
+        let source: URL
+        if rootFile != nil, let fileURL { source = fileURL } else if let s = compiledSource { source = s } else { return }
+        let line = editor.currentLine
+        Task {
+            if let spot = await SyncTeX.pdfSpot(pdf: pdf, source: source, line: line, column: 1) {
+                pdfTarget = PDFTarget(spot: spot)
+            }
+        }
+    }
+
+    func jumpFromPDF(page: Int, x: Double, y: Double) {
+        guard let pdf = pdfURL else { return }
+        Task {
+            guard let hit = await SyncTeX.sourceLine(pdf: pdf, page: page, x: x, y: y) else { return }
+            let name = (hit.file as NSString).lastPathComponent
+            let mine = [compiledSource?.lastPathComponent, fileURL?.lastPathComponent].compactMap { $0 }
+            if mine.contains(name) || rootFile == nil {
+                editor?.goTo(line: hit.line)
+            } else {
+                let url = URL(fileURLWithPath: hit.file).standardizedFileURL
+                NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, _ in }
+            }
+        }
+    }
+
+    func reveal(_ issue: Issue) {
+        if let line = issue.line, issue.inCurrentFile { editor?.goTo(line: line) }
+    }
+
+    // MARK: Formatting commands
+
+    func wrap(_ prefix: String, _ suffix: String) { editor?.wrapSelection(prefix, suffix) }
+    func toggleComment() { editor?.toggleComment() }
+
+    // MARK: AI · inline write / edit
+
+    struct InlineEdit {
+        var range: NSRange
+        var original: String
+        var proposed = ""
+        var instruction: String
+        var isStreaming = true
+        var error: String?
+    }
+
+    var showInlineBar = false
+    var inlineFocusToken = 0
+    var inline: InlineEdit?
+    private var aiTask: Task<Void, Never>?
+    var store: ModelStore { .shared }
+
+    func openInlineBar() {
+        showInlineBar = true
+        inlineFocusToken += 1
+    }
+
+    func runInline(_ instruction: String) {
+        guard let editor, let profile = store.profile(for: .write) else { return }
+        let ns = editor.string as NSString
+        let sel = editor.selectedRange()
+        let before = ns.substring(with: NSRange(location: max(0, sel.location - 8000), length: min(8000, sel.location)))
+        let afterStart = NSMaxRange(sel)
+        let after = ns.substring(with: NSRange(location: afterStart, length: min(3000, ns.length - afterStart)))
+        let original = ns.substring(with: sel)
+        let req = AIService.editRequest(instruction: instruction, selection: original, before: before, after: after,
+                                        documentOutline: outline.map(\.title).joined(separator: " · "))
+        inline = InlineEdit(range: sel, original: original, instruction: instruction)
+        showInlineBar = false
+        refreshMarks()
+        stream(profile, req) { [weak self] chunk in self?.inline?.proposed += chunk } done: { [weak self] error in
+            guard let self, inline != nil else { return }
+            inline?.isStreaming = false
+            inline?.error = error
+            inline?.proposed = AIService.cleanEdit(inline?.proposed ?? "", original: original)
+        }
+    }
+
+    func retryInline() {
+        guard let i = inline else { return }
+        editor?.setSelectedRange(i.range)
+        runInline(i.instruction)
+    }
+
+    func acceptInline() {
+        guard let i = inline, !i.isStreaming, let editor else { return }
+        let ns = editor.string as NSString
+        guard NSMaxRange(i.range) <= ns.length, ns.substring(with: i.range) == i.original else {
+            inline?.error = "The text changed while the AI was writing. Retry to start over."
+            return
+        }
+        inline = nil
+        editor.replace(i.range, with: i.proposed, select: true)
+        refreshMarks()
+    }
+
+    func discardInline() {
+        aiTask?.cancel()
+        inline = nil
+        refreshMarks()
+    }
+
+    func fixWithAI(_ issue: Issue) {
+        guard let editor, let line = issue.line, issue.inCurrentFile, let profile = store.profile(for: .write) else { return }
+        let first = max(1, line - 6), last = line + 6
+        guard let r1 = editor.range(ofLine: first) else { return }
+        var r2 = editor.range(ofLine: last) ?? editor.range(ofLine: editor.currentLine) ?? r1
+        if NSMaxRange(r2) < NSMaxRange(r1) { r2 = r1 }
+        let ns = editor.string as NSString
+        var range = NSRange(location: r1.location, length: NSMaxRange(r2) - r1.location)
+        if range.length == 0 { range = NSRange(location: r1.location, length: ns.length - r1.location) }
+        let original = ns.substring(with: range)
+        let numbered = original.split(separator: "\n", omittingEmptySubsequences: false).enumerated()
+            .map { "\(first + $0.offset): \($0.element)" }.joined(separator: "\n")
+        let preamble = String(text.components(separatedBy: "\\begin{document}").first?.prefix(4000) ?? "")
+        let req = AIService.fixRequest(error: issue.message, numberedSnippet: numbered, preamble: preamble)
+        inline = InlineEdit(range: range, original: original, instruction: "Fix: \(issue.message)")
+        editor.scrollRangeToVisible(range)
+        refreshMarks()
+        stream(profile, req) { [weak self] chunk in self?.inline?.proposed += chunk } done: { [weak self] error in
+            guard let self, inline != nil else { return }
+            inline?.isStreaming = false
+            inline?.error = error
+            inline?.proposed = AIService.cleanEdit(inline?.proposed ?? "", original: original)
+        }
+    }
+
+    private func stream(_ profile: ModelProfile, _ req: LLMRequest, chunk: @escaping (String) -> Void,
+                        done: @escaping (String?) -> Void) {
+        aiTask?.cancel()
+        guard profile.isReady else {
+            done("“\(profile.name)” isn’t set up yet. Add its API key or model in Settings → Models.")
+            return
+        }
+        aiTask = Task {
+            do {
+                for try await c in LLM.stream(profile, req) {
+                    if Task.isCancelled { return }
+                    chunk(c)
+                }
+                done(nil)
+            } catch is CancellationError {
+            } catch {
+                if !Task.isCancelled { done(error.localizedDescription) }
+            }
+        }
+    }
+
+    // MARK: AI · review
+
+    var findings: [AIService.Finding] = []
+    var isReviewing = false
+    var reviewError: String?
+    var reviewFocus = AIService.reviewFoci[0]
+    var reviewSelectionOnly = false
+    var reviewExtra = ""
+    private var reviewTask: Task<Void, Never>?
+
+    func runReview() {
+        guard let profile = store.profile(for: .review) else { return }
+        guard profile.isReady else { reviewError = "“\(profile.name)” isn’t set up yet. Open Settings → Models."; return }
+        let source = reviewSelectionOnly && hasSelection ? selectedText : (editor?.string ?? text)
+        let req = AIService.reviewRequest(focus: reviewFocus.prompt, extra: reviewExtra, text: source)
+        isReviewing = true
+        reviewError = nil
+        findings = []
+        refreshMarks()
+        reviewTask?.cancel()
+        reviewTask = Task {
+            do {
+                let raw = try await LLM.complete(profile, req)
+                guard !Task.isCancelled else { return }
+                if let f = AIService.parseFindings(raw) {
+                    findings = f
+                    if f.isEmpty { reviewError = "No issues found." }
+                } else {
+                    reviewError = "The model didn’t return a readable review. Its answer:\n\n" + String(raw.prefix(1500))
+                }
+            } catch {
+                if !Task.isCancelled { reviewError = error.localizedDescription }
+            }
+            isReviewing = false
+            refreshMarks()
+        }
+    }
+
+    func cancelReview() { reviewTask?.cancel(); isReviewing = false }
+
+    func range(of finding: AIService.Finding) -> NSRange? {
+        guard let s = editor?.string, !finding.quote.isEmpty else { return nil }
+        let ns = s as NSString
+        let r = ns.range(of: finding.quote)
+        if r.location != NSNotFound { return r }
+        // models sometimes reflow whitespace: match it loosely
+        let words = finding.quote.split(whereSeparator: \.isWhitespace).map { NSRegularExpression.escapedPattern(for: String($0)) }
+        guard !words.isEmpty, let re = try? NSRegularExpression(pattern: words.joined(separator: #"\s+"#)) else { return nil }
+        return re.firstMatch(in: s, range: NSRange(location: 0, length: ns.length))?.range
+    }
+
+    func revealFinding(_ f: AIService.Finding) {
+        guard let r = range(of: f), let editor else { return }
+        editor.window?.makeFirstResponder(editor)
+        editor.setSelectedRange(r)
+        editor.scrollRangeToVisible(r)
+        editor.showFindIndicator(for: r)
+    }
+
+    func applyFinding(_ f: AIService.Finding) {
+        guard let r = range(of: f), let editor else { return }
+        editor.replace(r, with: f.suggestion, select: true)
+        dismissFinding(f)
+    }
+
+    func dismissFinding(_ f: AIService.Finding) {
+        findings.removeAll { $0.id == f.id }
+        refreshMarks()
+    }
+
+    static func color(for s: AIService.Finding.Severity) -> NSColor {
+        switch s {
+        case .high: .systemRed
+        case .medium: .systemOrange
+        case .low: .systemBlue
+        }
+    }
+
+    func refreshMarks() {
+        var marks = findings.compactMap { f in range(of: f).map { ($0, Self.color(for: f.severity)) } }
+        if let i = inline { marks.append((i.range, .controlAccentColor)) }
+        editor?.setMarks(marks)
+    }
+
+    // MARK: AI · chat
+
+    struct ChatEntry: Identifiable { let id = UUID(); var turn: ChatTurn; var error: String? }
+    var chat: [ChatEntry] = []
+    var isChatting = false
+    var chatIncludesDocument = true
+    private var chatTask: Task<Void, Never>?
+
+    func sendChat(_ message: String) {
+        let msg = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !msg.isEmpty, let profile = store.profile(for: .write) else { return }
+        chat.append(ChatEntry(turn: ChatTurn(role: .user, text: msg)))
+        let turns = chat.filter { $0.error == nil }.map(\.turn)
+        chat.append(ChatEntry(turn: ChatTurn(role: .assistant, text: "")))
+        let index = chat.count - 1
+        guard profile.isReady else {
+            chat[index].error = "“\(profile.name)” isn’t set up yet. Open Settings → Models."
+            return
+        }
+        let system = AIService.chatSystem(document: chatIncludesDocument ? (editor?.string ?? text) : nil,
+                                          selection: hasSelection ? selectedText : nil, fileName: fileName)
+        isChatting = true
+        chatTask?.cancel()
+        chatTask = Task {
+            do {
+                for try await c in LLM.stream(profile, LLMRequest(system: system, turns: turns)) {
+                    guard index < chat.count else { break }
+                    chat[index].turn.text += c
+                }
+            } catch {
+                if index < chat.count, !Task.isCancelled { chat[index].error = error.localizedDescription }
+            }
+            isChatting = false
+        }
+    }
+
+    func stopChat() { chatTask?.cancel(); isChatting = false }
+    func clearChat() { stopChat(); chat = [] }
+
+    func insert(_ snippet: String, replacingSelection: Bool) {
+        guard let editor else { return }
+        let sel = editor.selectedRange()
+        editor.replace(replacingSelection ? sel : NSRange(location: NSMaxRange(sel), length: 0), with: snippet, select: true)
+        editor.window?.makeFirstResponder(editor)
+    }
+
+    // MARK: AI · ghost autocomplete
+
+    private var ghostTask: Task<Void, Never>?
+
+    private func scheduleGhostCompletion() {
+        ghostTask?.cancel()
+        guard UserDefaults.standard.bool(forKey: "autocomplete"), let editor,
+              let profile = store.profile(for: .complete), profile.isReady, inline == nil else { return }
+        let sel = editor.selectedRange()
+        let ns = editor.string as NSString
+        guard sel.length == 0, sel.location > 0 else { return }
+        // only at the end of a line, or before whitespace / a closing brace
+        if sel.location < ns.length {
+            let next = ns.character(at: sel.location)
+            guard [10, 32, 9, 125, 93, 36].contains(next) else { return }
+        }
+        let v = version
+        ghostTask = Task {
+            try? await Task.sleep(for: .milliseconds(650))
+            guard !Task.isCancelled, v == version else { return }
+            let before = ns.substring(with: NSRange(location: max(0, sel.location - 4000), length: min(4000, sel.location)))
+            let after = ns.substring(with: NSRange(location: sel.location, length: min(1200, ns.length - sel.location)))
+            guard let raw = try? await LLM.complete(profile, AIService.completionRequest(before: before, after: after)),
+                  !Task.isCancelled, v == version else { return }
+            var s = AIService.stripFences(raw)
+            if before.hasSuffix(" ") || before.hasSuffix("\n") { s = String(s.drop { $0 == " " }) }
+            self.editor?.showGhost(s.trimmingCharacters(in: .newlines), at: sel.location)
+        }
+    }
+}
+
+// MARK: - Focused value for menu commands
+
+struct WorkspaceKey: FocusedValueKey { typealias Value = Workspace }
+extension FocusedValues {
+    var workspace: Workspace? {
+        get { self[WorkspaceKey.self] }
+        set { self[WorkspaceKey.self] = newValue }
+    }
+}

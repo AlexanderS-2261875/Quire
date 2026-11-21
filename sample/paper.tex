@@ -1,0 +1,46 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath, amssymb, amsthm}
+\usepackage{graphicx}
+\usepackage{hyperref}
+
+\newtheorem{theorem}{Theorem}
+\newcommand{\R}{\mathbb{R}}
+
+\title{On the Convergence of Simple Series}
+\author{A. Author}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We revisit a classical result on geometric series and show how it's proof generalises.
+It is a very very important result that is used alot.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+Let $x \in \R$ with $|x| < 1$. Then the geometric series converges:
+$$ \sum_{k=0}^{\infty} x^k = \frac{1}{1-x}. $$
+As shown in Section \ref{sec:intro}, the derivative is easy.
+
+\section{Main result}
+\begin{theorem}
+\label{thm:main}
+For every $n \in \mathbb{N}$,
+\begin{equation}
+  \sum_{k=1}^{n} k^2 = \frac{n(n+1)(2n+1)}{6}.
+  \label{eq:squares}
+\end{equation}
+\end{theorem}
+
+\begin{proof}
+By induction on $n$. The case $n=1$ is clear. Assuming (\ref{eq:squares}) for $n$, we add $(n+1)^2$ and simplify.
+\end{proof}
+
+\section{Conclusion}
+Theorem \ref{thm:main} is proven, see \cite{knuth1984}.
+
+\bibliographystyle{plain}
+\bibliography{refs}
+\end{document}

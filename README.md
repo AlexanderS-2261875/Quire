@@ -1,0 +1,57 @@
+# Quire
+
+A native LaTeX editor for macOS, with AI that writes, edits, reviews and fixes alongside you, using any model you like. Folio's sibling: Folio reads Markdown, Quire writes LaTeX.
+
+## Writing LaTeX
+
+- **Live preview**: typesets as you pause typing (latexmk with pdfLaTeX, XeLaTeX or LuaLaTeX) and keeps your place in the PDF. You don't need to save first.
+- **SyncTeX**: ⌘⇧J shows the cursor's line in the PDF; ⌘-click the PDF to jump back to the source.
+- **Errors you can act on**: errors and warnings are listed under the editor with line numbers and a red dot in the gutter. Click to jump, or use **Fix with AI**.
+- **Editor that knows LaTeX**: syntax colouring, line numbers, auto-closing `{}` `[]` `$$`, `\begin{env}` + ⏎ closes the environment, `\item` continues lists.
+- **Completion** of commands (with snippets such as `\frac{}{}`), environments, packages, your `\newcommand`s, `\ref{}` labels and `\cite{}` keys from your `.bib` files.
+- Format shortcuts: ⌘B bold, ⌘I italic, ⌘⇧E emphasis, ⌘⇧M inline math, ⌘/ comment. Outline menu to jump between sections, plus a word count.
+- Multi-file projects: put `% !TEX root = main.tex` in an included file. Pick the engine with `% !TEX program = xelatex`.
+- The PDF is saved next to your `.tex` file. Aux files stay out of the way in `~/Library/Caches/Quire`.
+
+## AI
+
+| | |
+|---|---|
+| **⌘K Write or edit** | Describe what you want: “turn this into a booktabs table”, “prove this lemma”, “TikZ diagram of a binary tree”. With a selection it rewrites it; without one it writes at the cursor. Quick actions: Improve, Fix grammar, Shorten, Expand, Formal, Clean up LaTeX, Continue. The result appears as a word-level diff to accept (⌘⏎), retry or discard. |
+| **⌘⇧R Review** | Comments on writing, maths, LaTeX practice, or a referee-style read. Each comment is anchored to the text (underlined in the editor) and comes with a fix you can apply in one click. |
+| **Chat** | Ask about your document. LaTeX in answers can be inserted or replace the selection in one click. |
+| **Fix with AI** | Sends the compile error plus the surrounding lines and proposes a minimal fix as a diff. |
+| **Autocomplete** | Optional ghost text as you type. Tab accepts, Esc dismisses. |
+
+### Any model
+
+Settings → Models. Add as many as you like, then choose which one does writing, review and autocomplete:
+
+- **Anthropic**: Claude Opus 5.5, Sonnet 5.5, Haiku 5.5
+- **OpenAI-compatible**: OpenAI, OpenRouter, Mistral, Groq, DeepSeek, Together, and local servers like **Ollama**, **LM Studio**, vLLM
+- **Google Gemini**
+- **Any command-line tool** that reads a prompt on stdin, for example `claude -p` (uses your Claude subscription, no API key), `llm`, `ollama run …`
+
+“Fetch list” shows the models a provider offers. API keys are kept in the macOS Keychain.
+
+## Install
+
+Requires macOS 26 and a TeX distribution ([MacTeX](https://tug.org/mactex/) or BasicTeX).
+
+```sh
+./build.sh            # → build/Quire.app
+./build.sh --install  # also copies it to ~/Applications
+```
+
+Open files with right-click → **Open With → Quire**, or `open -a Quire paper.tex`.
+
+## Development
+
+`sample/` has a paper (with a `.bib`) and two broken files for checking error handling.
+
+- `QUIRE_SNAPSHOT_DIR=/dir` writes PNGs of each window a few seconds after launch. Add `QUIRE_DEMO=ai` to fill the AI views with sample content.
+- `QUIRE_AI_TEST=file.tex` runs a review and an edit with the review model, prints the results and quits. Set `QUIRE_AI_KIND` and `QUIRE_AI_BASE` to point it at another provider or a mock server.
+
+## License
+
+MIT

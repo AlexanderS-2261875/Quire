@@ -1,0 +1,177 @@
+import Foundation
+
+/// The prompts behind Quire's AI features. They are written to work with any capable model,
+/// so they ask for plain output and the parsing is forgiving.
+enum AIService {
+    static let base = """
+    You are an expert LaTeX author and editor working inside Quire, a LaTeX editor. \
+    You know LaTeX, its common packages (amsmath, amsthm, graphicx, tikz, biblatex, hyperref, booktabs, siunitx…) \
+    and academic writing well. Keep the author's voice, language and notation; never invent citations, data or results.
+    """
+
+    // MARK: Write / edit
+
+    struct QuickAction: Identifiable, Hashable {
+        var id: String { title }
+        var title: String
+        var symbol: String
+        var instruction: String
+        var needsSelection = true
+    }
+
+    static let quickActions: [QuickAction] = [
+        QuickAction(title: "Improve", symbol: "wand.and.stars", instruction: "Improve the clarity, flow and style of this text while keeping its meaning."),
+        QuickAction(title: "Fix grammar", symbol: "textformat.abc", instruction: "Fix spelling, grammar and punctuation only. Change nothing else."),
+        QuickAction(title: "Shorten", symbol: "arrow.down.right.and.arrow.up.left", instruction: "Make this more concise without losing content."),
+        QuickAction(title: "Expand", symbol: "arrow.up.left.and.arrow.down.right", instruction: "Expand this with more detail and explanation, in the same style."),
+        QuickAction(title: "Formal", symbol: "graduationcap", instruction: "Rewrite this in a formal academic register."),
+        QuickAction(title: "Clean up LaTeX", symbol: "curlybraces", instruction: "Improve the LaTeX markup: proper environments, spacing (~, \\,), \\eqref, consistent notation, no deprecated commands. Keep the text."),
+        QuickAction(title: "Continue", symbol: "text.append", instruction: "Continue writing from the cursor in the same style, about one paragraph.", needsSelection: false),
+    ]
+
+    static func editRequest(instruction: String, selection: String, before: String, after: String,
+                            documentOutline: String) -> LLMRequest {
+        let mode = selection.isEmpty
+            ? "There is no selection. Write new LaTeX to be inserted at the cursor (marked ⟨CURSOR⟩)."
+            : "Rewrite the selected passage (between ⟨SELECTION⟩ and ⟨/SELECTION⟩)."
+        let system = base + """
+
+        \(mode)
+        Reply with ONLY the LaTeX that replaces the selection or goes at the cursor: no explanations, \
+        no Markdown, no code fences, and no \\documentclass or preamble unless asked. \
+        It must fit seamlessly with the surrounding text and compile. Match the existing indentation.
+        """
+        let context = selection.isEmpty
+            ? "\(before)⟨CURSOR⟩\(after)"
+            : "\(before)⟨SELECTION⟩\(selection)⟨/SELECTION⟩\(after)"
+        let user = """
+        Document outline: \(documentOutline.isEmpty ? "(none)" : documentOutline)
+
+        Context:
+        \(context)
+
+        Instruction: \(instruction)
+        """
+        return LLMRequest(system: system, turns: [ChatTurn(role: .user, text: user)])
+    }
+
+    static func fixRequest(error: String, numberedSnippet: String, preamble: String) -> LLMRequest {
+        let system = base + """
+
+        The document fails to compile. You get the error and the numbered source lines around it. \
+        Reply with ONLY the corrected version of exactly those lines (without the line numbers), \
+        changing as little as possible. No explanations, no code fences.
+        """
+        let user = """
+        Preamble (for reference, do not repeat it):
+        \(preamble)
+
+        Error: \(error)
+
+        Lines:
+        \(numberedSnippet)
+        """
+        return LLMRequest(system: system, turns: [ChatTurn(role: .user, text: user)])
+    }
+
+    // MARK: Autocomplete
+
+    static func completionRequest(before: String, after: String) -> LLMRequest {
+        let system = """
+        You are an autocomplete engine inside a LaTeX editor. Continue the text at ⟨CURSOR⟩. \
+        Reply with ONLY the text to insert: at most one sentence or one line of LaTeX, no explanations, no code fences. \
+        If the cursor is mid-word, start with the rest of that word. If nothing sensible fits, reply with nothing.
+        """
+        return LLMRequest(system: system, turns: [ChatTurn(role: .user, text: "\(before)⟨CURSOR⟩\(after)")],
+                          maxTokens: 200, quick: true)
+    }
+
+    // MARK: Review
+
+    struct ReviewFocus: Identifiable, Hashable {
+        var id: String { title }
+        var title: String
+        var prompt: String
+    }
+
+    static let reviewFoci: [ReviewFocus] = [
+        ReviewFocus(title: "Everything", prompt: "Review writing quality, mathematical correctness, LaTeX usage and structure."),
+        ReviewFocus(title: "Writing & clarity", prompt: "Focus on clarity, grammar, concision, flow and ambiguous phrasing."),
+        ReviewFocus(title: "Math & correctness", prompt: "Focus on the correctness of mathematics, proofs, definitions, notation consistency and logical gaps."),
+        ReviewFocus(title: "LaTeX best practices", prompt: "Focus on LaTeX usage: wrong or deprecated commands, $$ instead of \\[ \\], missing ~ before \\ref/\\cite, manual spacing, \\eqref, labels, tables (booktabs), units (siunitx), figure placement."),
+        ReviewFocus(title: "Like a referee", prompt: "Act as a demanding peer reviewer: unclear claims, unsupported statements, missing definitions, weak structure, overclaiming."),
+    ]
+
+    struct Finding: Identifiable, Hashable {
+        enum Severity: String { case high, medium, low }
+        let id = UUID()
+        var severity: Severity
+        var category: String
+        var quote: String
+        var issue: String
+        var suggestion: String
+    }
+
+    static func reviewRequest(focus: String, extra: String, text: String) -> LLMRequest {
+        let system = base + """
+
+        Review the LaTeX source you are given. \(focus) \(extra)
+        Reply with ONLY a JSON array (no prose, no code fences). Each element:
+        {"severity": "high"|"medium"|"low", "category": short label, \
+        "quote": an exact, verbatim excerpt of the source (copy it character for character, 5–200 characters, unique enough to find), \
+        "issue": what is wrong, one or two sentences, \
+        "suggestion": the replacement text for the quote (LaTeX), or "" if there is no direct fix}
+        Order by importance. Report at most 25 findings; skip nitpicks if there are serious problems. \
+        If everything is fine, reply with [].
+        """
+        return LLMRequest(system: system, turns: [ChatTurn(role: .user, text: text)])
+    }
+
+    static func parseFindings(_ raw: String) -> [Finding]? {
+        let s = stripFences(raw)
+        guard let a = s.firstIndex(of: "["), let b = s.lastIndex(of: "]"), a < b,
+              let arr = try? JSONSerialization.jsonObject(with: Data(s[a...b].utf8)) as? [[String: Any]] else { return nil }
+        return arr.compactMap { d in
+            guard let issue = d["issue"] as? String else { return nil }
+            return Finding(severity: Finding.Severity(rawValue: (d["severity"] as? String ?? "").lowercased()) ?? .medium,
+                           category: d["category"] as? String ?? "",
+                           quote: d["quote"] as? String ?? "",
+                           issue: issue,
+                           suggestion: d["suggestion"] as? String ?? "")
+        }
+    }
+
+    // MARK: Chat
+
+    static func chatSystem(document: String?, selection: String?, fileName: String) -> String {
+        var s = base + """
+
+        You are chatting with the author of "\(fileName)". Answer helpfully and concisely. \
+        When you propose LaTeX for the document, put it in a ```latex code block so the author can insert it with one click.
+        """
+        if let document { s += "\n\nThe current document:\n<document>\n\(document)\n</document>" }
+        if let selection, !selection.isEmpty { s += "\n\nThe author has selected:\n<selection>\n\(selection)\n</selection>" }
+        return s
+    }
+
+    // MARK: Helpers
+
+    /// Removes a surrounding Markdown code fence, if a model added one anyway.
+    static func stripFences(_ s: String) -> String {
+        var t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.hasPrefix("```") {
+            if let nl = t.firstIndex(of: "\n") { t = String(t[t.index(after: nl)...]) } else { t = "" }
+            if let end = t.range(of: "```", options: .backwards) { t = String(t[..<end.lowerBound]) }
+        }
+        return t
+    }
+
+    /// Cleans an edit so it slots into the document: no fences, same trailing-newline shape as the original.
+    static func cleanEdit(_ s: String, original: String) -> String {
+        var t = stripFences(s)
+        if original.isEmpty { return t }
+        if !original.hasSuffix("\n") { while t.hasSuffix("\n") { t.removeLast() } }
+        else if !t.hasSuffix("\n") { t += "\n" }
+        return t
+    }
+}
