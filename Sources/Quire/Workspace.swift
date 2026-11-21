@@ -129,12 +129,38 @@ final class Workspace {
             let name = text[m].split(separator: "=").last?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
             if let e = Engine(rawValue: name) { return e }
         }
-        if text.contains("\\usepackage{fontspec}") || text.contains("\\usepackage{unicode-math}") {
-            return engineOverride ?? .xelatex
-        }
+        if engineOverride == nil, needsUnicodeEngine { return .xelatex }
         return engineOverride ?? Engine(rawValue: UserDefaults.standard.string(forKey: "engine") ?? "") ?? .pdflatex
     }
     var engineOverride: Engine?
+
+    private static let unicodeOnly = #"\\(?:usepackage|RequirePackage)(?:\[[^\]]*\])?\{[^}]*\b(?:fontspec|unicode-math|polyglossia)\b"#
+
+    /// The document, or a local .sty/.cls it loads (e.g. \usepackage{../mystyle}), needs XeLaTeX or LuaLaTeX.
+    var needsUnicodeEngine: Bool {
+        if text.range(of: Self.unicodeOnly, options: .regularExpression) != nil { return true }
+        guard let dir = fileURL?.deletingLastPathComponent() else { return false }
+        var names = matches(#"\\(?:usepackage|RequirePackage)(?:\[[^\]]*\])?\{([^}]+)\}"#, in: text).map { ($0, "sty") }
+        names += matches(#"\\documentclass(?:\[[^\]]*\])?\{([^}]+)\}"#, in: text).map { ($0, "cls") }
+        for (list, ext) in names {
+            for name in list.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespaces) }) where !name.isEmpty {
+                let url = dir.appendingPathComponent(name.hasSuffix(".\(ext)") ? name : "\(name).\(ext)").standardizedFileURL
+                if Self.localStyleNeedsUnicode(url) { return true }
+            }
+        }
+        return false
+    }
+
+    /// Cached by modification date, since `engine` is read on every redraw of the toolbar.
+    private static var styleCache: [URL: (Date, Bool)] = [:]
+    private static func localStyleNeedsUnicode(_ url: URL) -> Bool {
+        guard let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { return false }
+        if let c = styleCache[url], c.0 == date { return c.1 }
+        let s = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        let needs = s.range(of: unicodeOnly, options: .regularExpression) != nil
+        styleCache[url] = (date, needs)
+        return needs
+    }
 
     /// `% !TEX root = main.tex`: this file is part of a bigger document.
     var rootFile: URL? {
