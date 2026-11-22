@@ -125,13 +125,15 @@ final class LaTeXTextView: NSTextView {
         }
         super.insertText(s, replacementRange: replacementRange)
 
-        if s.count == 1, s.first!.isLetter { offerCompletion(minLength: 2) }
+        if s.count == 1, s.first!.isLetter { offerCompletion() }
     }
 
     /// Opens the completion list while typing a command, or inside \ref{, \cite{, \begin{.
-    private func offerCompletion(minLength: Int = 0) {
+    /// Inside an argument (\\usepackage{…}, \\ref{…}, \\begin{…}) the list opens even when it is empty;
+    /// for a \\command it waits for two letters, so plain typing isn't interrupted.
+    private func offerCompletion() {
         let r = rangeForUserCompletion
-        guard r.location != NSNotFound, r.length >= minLength else { return }
+        guard r.location != NSNotFound, r.length >= (completionContext(for: r) == .command ? 2 : 0) else { return }
         let words = completions(forPartialWordRange: r, indexOfSelectedItem: nil) ?? []
         let typed = (string as NSString).substring(with: r)
         if !words.isEmpty, !(words.count == 1 && words[0] == typed) {
@@ -152,6 +154,8 @@ final class LaTeXTextView: NSTextView {
             }
         }
         super.deleteBackward(sender)
+        // deleting back into an argument or a command brings the list back
+        offerCompletion()
     }
 
     override func insertNewline(_ sender: Any?) {

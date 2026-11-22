@@ -66,6 +66,10 @@ enum DebugSnapshot {
         // typed letter by letter; the list must open by itself and keep working while typing
         let typed: [(String, Int, String, String, Int)] = [
             ("\\usepackage{}", 12, "math", "\\usepackage{mathtools}", 22),
+            // macOS preselects the entry used last, so accept any package here
+            ("\\usepackage{m}", 14, "⌫", "re:^\\\\usepackage\\{[a-z0-9-]+\\}$", -1),
+            ("see \\ref{s}", 10, "⌫", "see \\ref{sec:a}", 15),
+            ("\\sect", 5, "⌫", "\\section{}", 9),
             ("", 0, "\\use", "\\usepackage{}", 12),
         ]
         tv.labelProvider = { ["sec:a"] }
@@ -79,7 +83,10 @@ enum DebugSnapshot {
         var t = 0
         func check(_ start: String, _ expText: String, _ expCaret: Int, then: @escaping () -> Void) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                let ok = tv.string == expText && tv.selectedRange().location == expCaret
+                let ok = expText.hasPrefix("re:")
+                    ? tv.string.range(of: String(expText.dropFirst(3)), options: .regularExpression) != nil
+                        && tv.selectedRange().location == (tv.string as NSString).length
+                    : tv.string == expText && tv.selectedRange().location == expCaret
                 if !ok { failures += 1 }
                 print(ok ? "ok  " : "FAIL", start.debugDescription, "→", tv.string.debugDescription, "caret", tv.selectedRange().location,
                       ok ? "" : "(expected \(expText.debugDescription) caret \(expCaret))")
@@ -96,6 +103,8 @@ enum DebugSnapshot {
             let keys = c.2.map(String.init) + ["\t"]
             let box = EventBox(keys.map { k in
                 k == "\t" ? key(48)
+                    : k == "⌫" ? NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber,
+                                                  context: nil, characters: "\u{7f}", charactersIgnoringModifiers: "\u{7f}", isARepeat: false, keyCode: 51)!
                     : NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber,
                                        context: nil, characters: k, charactersIgnoringModifiers: k, isARepeat: false, keyCode: 0)!
             })
