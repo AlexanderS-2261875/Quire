@@ -66,6 +66,19 @@ final class Compiler {
         return base
     }
 
+    /// The document's folder and up to two parents, stopping before the home folder or the disk root.
+    static func searchDirs(from dir: URL) -> [URL] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        var dirs: [URL] = []
+        var d = dir.standardizedFileURL
+        for _ in 0..<3 {
+            guard d.path != home, d.path != "/", d.path != "/Users" else { break }
+            dirs.append(d)
+            d = d.deletingLastPathComponent()
+        }
+        return dirs.isEmpty ? [dir] : dirs
+    }
+
     func cancel() {
         if let p = process, p.isRunning { p.terminate() }
         process = nil
@@ -102,9 +115,14 @@ final class Compiler {
         p.currentDirectoryURL = workDir
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = TeX.path
-        // let TeX find files next to the document even though the snapshot lives in the cache
-        env["TEXINPUTS"] = "\(workDir.path):"
-        env["BIBINPUTS"] = "\(workDir.path):"
+        // let TeX find files next to the document even though the snapshot lives in the cache,
+        // and shared styles kept a level or two up (notes/mystyle.sty used from notes/lecture01/)
+        // Relative to the working directory: TeX's path lookup breaks on folder names with commas.
+        let levels = Self.searchDirs(from: workDir).count
+        let relative = [".", "..", "../.."].prefix(levels).joined(separator: ":") + ":"
+        env["TEXINPUTS"] = relative
+        // bibtex may run from the output folder, so give it the absolute folder too
+        env["BIBINPUTS"] = "\(workDir.path):" + relative
         env["max_print_line"] = "10000"
         p.environment = env
         let pipe = Pipe()

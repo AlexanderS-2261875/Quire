@@ -144,8 +144,9 @@ final class Workspace {
         names += matches(#"\\documentclass(?:\[[^\]]*\])?\{([^}]+)\}"#, in: text).map { ($0, "cls") }
         for (list, ext) in names {
             for name in list.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespaces) }) where !name.isEmpty {
-                let url = dir.appendingPathComponent(name.hasSuffix(".\(ext)") ? name : "\(name).\(ext)").standardizedFileURL
-                if Self.localStyleNeedsUnicode(url) { return true }
+                let file = name.hasSuffix(".\(ext)") ? name : "\(name).\(ext)"
+                for d in Compiler.searchDirs(from: dir)
+                where Self.localStyleNeedsUnicode(d.appendingPathComponent(file).standardizedFileURL) { return true }
             }
         }
         return false

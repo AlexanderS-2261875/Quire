@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 struct EditorView: View {
     @Binding var document: TeXDocument
@@ -139,6 +140,9 @@ struct IssuesBar: View {
                 status
                 Spacer()
                 if let r = ws.result, !r.issues.isEmpty {
+                    Button("Copy") { Issue.copy(r.issues, fileName: ws.fileName) }
+                        .buttonStyle(.borderless).font(.caption)
+                        .help("Copy all errors and warnings")
                     Button(expanded ? "Hide" : "Show") { expanded.toggle() }.buttonStyle(.borderless).font(.caption)
                 }
                 Button("Log") { ws.showLog = true }.buttonStyle(.borderless).font(.caption).disabled(ws.result == nil)
@@ -211,6 +215,11 @@ struct IssueRow: View {
         .contentShape(Rectangle())
         .onHover { hover = $0 }
         .onTapGesture { ws.reveal(issue) }
+        .contextMenu {
+            Button("Copy") { Issue.copy([issue], fileName: ws.fileName) }
+            Button("Copy All") { Issue.copy(ws.result?.issues ?? [issue], fileName: ws.fileName) }
+            if issue.line != nil && issue.inCurrentFile { Button("Go to Line") { ws.reveal(issue) } }
+        }
     }
 }
 
@@ -236,5 +245,24 @@ struct LogSheet: View {
             }
         }
         .frame(width: 760, height: 560)
+    }
+}
+
+extension Issue {
+    /// One issue per line, compiler style: "file:line: error: message".
+    var copyText: String {
+        let kindName = kind == .error ? "error" : kind == .warning ? "warning" : "bad box"
+        let where_ = [file.map { ($0 as NSString).lastPathComponent }, line.map(String.init)].compactMap { $0 }.joined(separator: ":")
+        return (where_.isEmpty ? "" : where_ + ": ") + kindName + ": " + message
+    }
+
+    static func copy(_ issues: [Issue], fileName: String) {
+        let text = issues.map { i in
+            var i = i
+            if i.file == nil, i.inCurrentFile, i.line != nil { i.file = fileName }
+            return i.copyText
+        }.joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
     }
 }
