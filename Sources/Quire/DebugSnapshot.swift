@@ -65,12 +65,14 @@ enum DebugSnapshot {
         ]
         // typed letter by letter; the list must open by itself and keep working while typing
         let typed: [(String, Int, String, String, Int)] = [
-            ("\\usepackage{}", 12, "math", "\\usepackage{mathtools}", 22),
+            ("\\usepackage{}", 12, "math⇥", "\\usepackage{mathtools}", 22),
             // macOS preselects the entry used last, so accept any package here
-            ("\\usepackage{m}", 14, "⌫", "re:^\\\\usepackage\\{[a-z0-9-]+\\}$", -1),
-            ("see \\ref{s}", 10, "⌫", "see \\ref{sec:a}", 15),
-            ("\\sect", 5, "⌫", "\\section{}", 9),
-            ("", 0, "\\use", "\\usepackage{}", 12),
+            ("\\usepackage{m}", 13, "⌫⇥", "re:^\\\\usepackage\\{[a-z0-9-]+\\}$", -1),
+            ("see \\ref{s}", 10, "⌫⇥", "see \\ref{sec:a}", 15),
+            ("", 0, "\\use⇥", "\\usepackage{}", 12),
+            // list open with a preview: Delete must remove characters, not bring the preview back
+            ("\\usepackage{mat}", 15, "h⌫⌫⌫", "\\usepackage{ma}", 14),
+            ("\\usepackage{}", 12, "m⌫⌫⌫⌫", "\\usepackage", 11),
         ]
         tv.labelProvider = { ["sec:a"] }
         var i = 0
@@ -100,7 +102,7 @@ enum DebugSnapshot {
             tv.setSelectedRange(NSRange(location: c.1, length: 0))
             // one key every 150 ms, like fast typing, then Tab; posted from another thread like real key events,
             // because the open completion list runs its own event loop
-            let keys = c.2.map(String.init) + ["\t"]
+            let keys = c.2.map { $0 == "⇥" ? "\t" : String($0) }
             let box = EventBox(keys.map { k in
                 k == "\t" ? key(48)
                     : k == "⌫" ? NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber,

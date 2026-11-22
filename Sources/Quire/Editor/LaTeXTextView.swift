@@ -154,8 +154,12 @@ final class LaTeXTextView: NSTextView {
             }
         }
         super.deleteBackward(sender)
-        // deleting back into an argument or a command brings the list back
-        offerCompletion()
+        // Emptying an argument ({…}) brings the list back. Not when the delete only removed a selection
+        // (e.g. the suggestion preview), and not while letters are left, or Delete would keep re-adding it.
+        if sel.length == 0 {
+            let r = rangeForUserCompletion
+            if r.location != NSNotFound, r.length == 0, completionContext(for: r) != .command { offerCompletion() }
+        }
     }
 
     override func insertNewline(_ sender: Any?) {
