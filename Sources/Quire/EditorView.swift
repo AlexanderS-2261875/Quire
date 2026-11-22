@@ -181,7 +181,12 @@ struct IssuesBar: View {
             }
             .font(.caption)
             .labelStyle(.titleAndIcon)
-            .onTapGesture { expanded.toggle() }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                expanded = true
+                ws.revealFirstError()
+            }
+            .help(ws.errorCount > 0 ? "Go to the first error" : "Show warnings")
         } else {
             Text("Not typeset yet").font(.caption).foregroundStyle(.secondary)
         }
@@ -202,8 +207,11 @@ struct IssueRow: View {
                 Text(issue.inCurrentFile ? "\(line)" : "\((issue.file as NSString?)?.lastPathComponent ?? ""):\(line)")
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(minWidth: 30, alignment: .trailing)
             }
-            Text(issue.message).font(.caption).lineLimit(1).truncationMode(.tail).help(issue.message)
+            Text(issue.message).font(.caption).lineLimit(1).truncationMode(.tail)
             Spacer()
+            if hover, ws.location(of: issue) != nil {
+                Image(systemName: "arrow.right.circle").font(.caption).foregroundStyle(.secondary)
+            }
             if issue.kind == .error && issue.line != nil && issue.inCurrentFile {
                 Button { ws.fixWithAI(issue) } label: { Label("Fix with AI", systemImage: "sparkles") }
                     .buttonStyle(.borderless).font(.caption).opacity(hover ? 1 : 0.7)
@@ -215,10 +223,12 @@ struct IssueRow: View {
         .contentShape(Rectangle())
         .onHover { hover = $0 }
         .onTapGesture { ws.reveal(issue) }
+        .help(ws.location(of: issue) == nil ? issue.message
+              : "Go to line \(issue.line ?? 0)\(issue.inCurrentFile ? "" : " in \((issue.file as NSString?)?.lastPathComponent ?? "")")")
         .contextMenu {
             Button("Copy") { Issue.copy([issue], fileName: ws.fileName) }
             Button("Copy All") { Issue.copy(ws.result?.issues ?? [issue], fileName: ws.fileName) }
-            if issue.line != nil && issue.inCurrentFile { Button("Go to Line") { ws.reveal(issue) } }
+            if ws.location(of: issue) != nil { Button("Go to Line") { ws.reveal(issue) } }
         }
     }
 }

@@ -27,6 +27,10 @@ final class Workspace {
         }
         compile()
         DebugSnapshot.demo(self)
+        takePendingLine()
+        goToObserver = NotificationCenter.default.addObserver(forName: Self.goToLine, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.takePendingLine() }
+        }
     }
 
     func textDidChange() {
@@ -281,8 +285,40 @@ final class Workspace {
         }
     }
 
+    /// The file an issue points at, when it is the open document or another file of this project
+    /// (an \input chapter, a local .sty). TeX's own packages are left alone.
+    func location(of issue: Issue) -> (url: URL?, line: Int)? {
+        guard let line = issue.line else { return nil }
+        if issue.inCurrentFile { return (nil, line) }
+        guard let file = issue.file, let dir = fileURL?.deletingLastPathComponent() else { return nil }
+        let url = (file.hasPrefix("/") ? URL(fileURLWithPath: file) : dir.appendingPathComponent(file)).standardizedFileURL
+        let roots = Compiler.searchDirs(from: dir).map(\.path)
+        guard roots.contains(where: { url.path.hasPrefix($0 + "/") }),
+              FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return (url, line)
+    }
+
     func reveal(_ issue: Issue) {
-        if let line = issue.line, issue.inCurrentFile { editor?.goTo(line: line) }
+        guard let loc = location(of: issue) else { return }
+        guard let url = loc.url, url != fileURL?.standardizedFileURL else { editor?.goTo(line: loc.line); return }
+        // another file: open it (or bring it forward) and jump there
+        Self.pendingLines[url.path] = loc.line
+        NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, _ in
+            NotificationCenter.default.post(name: Self.goToLine, object: url)
+        }
+    }
+
+    func revealFirstError() {
+        if let i = result?.issues.first(where: { $0.kind == .error && location(of: $0) != nil }) { reveal(i) }
+    }
+
+    static let goToLine = Notification.Name("QuireGoToLine")
+    static var pendingLines: [String: Int] = [:]
+    private var goToObserver: NSObjectProtocol?
+
+    private func takePendingLine() {
+        guard let path = fileURL?.standardizedFileURL.path, let line = Self.pendingLines.removeValue(forKey: path) else { return }
+        DispatchQueue.main.async { [weak self] in self?.editor?.goTo(line: line) }
     }
 
     // MARK: Formatting commands

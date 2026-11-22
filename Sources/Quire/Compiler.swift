@@ -193,6 +193,8 @@ enum LogParser {
                let mr = Range(m.range(at: 3), in: line) {
                 let file = String(line[fr])
                 var msg = String(line[mr])
+                // follow-ups of the real error, not errors of their own
+                if msg.hasPrefix("Emergency stop") || msg.contains("==> Fatal error occurred") { i += 1; continue }
                 // the next lines often hold the context ("l.12 \foo")
                 if i + 1 < lines.count, lines[i + 1].hasPrefix("l.") == false, msg.hasSuffix(".") == false,
                    !lines[i + 1].isEmpty, lines[i + 1].count < 120 {

@@ -39,6 +39,11 @@ enum DebugSnapshot {
     }
 
     static func demo(_ ws: Workspace) {
+        if ProcessInfo.processInfo.environment["QUIRE_DEMO"] == "reveal" {
+            // same call a click on the error count makes
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { ws.revealFirstError() }
+            return
+        }
         guard ProcessInfo.processInfo.environment["QUIRE_DEMO"] == "ai" else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
             ws.findings = [
