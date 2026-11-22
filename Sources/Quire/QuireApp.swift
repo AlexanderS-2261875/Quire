@@ -7,7 +7,7 @@ struct QuireApp: App {
     @AppStorage("showAI") private var showAI = true
     @AppStorage("autocomplete") private var autocomplete = false
 
-    init() { DebugSnapshot.start(); DebugSnapshot.aiSelfTest() }
+    init() { DebugSnapshot.start(); DebugSnapshot.aiSelfTest(); DebugSnapshot.completionSelfTest() }
 
     var body: some Scene {
         DocumentGroup(newDocument: TeXDocument()) { file in

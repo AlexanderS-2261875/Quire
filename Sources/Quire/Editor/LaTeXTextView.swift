@@ -262,43 +262,54 @@ final class LaTeXTextView: NSTextView {
         }
     }
 
+    /// The name part of a completion entry: `frac{}{}` → `frac`, `includegraphics[…]{}` → `includegraphics`.
+    private func completionName(_ word: String, _ ctx: CompletionContext?) -> String {
+        guard ctx == .command else { return word }
+        return String(word.prefix { $0.isLetter || $0 == "*" || $0 == "@" })
+    }
+
     override func insertCompletion(_ word: String, forPartialWordRange charRange: NSRange, movement: Int, isFinal flag: Bool) {
         let ctx = completionContext(for: charRange)
-        let accepted = flag && (movement == NSReturnTextMovement || movement == NSTabTextMovement)
-        guard accepted else {
-            // while browsing the list (or when the user typed on), insert the plain name
-            super.insertCompletion(word.replacingOccurrences(of: "{}", with: ""), forPartialWordRange: charRange,
-                                   movement: movement, isFinal: flag)
-            return
-        }
-        var text = word
-        var caretOffset: Int? = nil
-        if let r = text.range(of: "{}") {
-            caretOffset = text.distance(from: text.startIndex, to: r.lowerBound) + 1
-        }
-        // \begin{env → \begin{env}\n  \n\end{env}
+        let name = completionName(word, ctx)
+        // AppKit inserts a preview of the highlighted entry while the list is open and keeps track of it;
+        // let it place the name itself, so the preview is replaced rather than left behind.
+        super.insertCompletion(name, forPartialWordRange: charRange, movement: movement, isFinal: flag)
+        guard flag, movement == NSReturnTextMovement || movement == NSTabTextMovement else { return }
+
         let ns = string as NSString
+        let end = charRange.location + (name as NSString).length
+        guard end <= ns.length, ns.substring(with: NSRange(location: charRange.location, length: (name as NSString).length)) == name
+        else { return }
+        let after = ns.substring(from: end)
         let head = ns.substring(to: charRange.location)
-        if ctx == .environment, head.hasSuffix("\\begin{") {
-            let after = ns.substring(from: NSMaxRange(charRange))
-            let hasBrace = after.hasPrefix("}")
+
+        switch ctx {
+        case .command:
+            // add the snippet's arguments and put the caret in the first one
+            let suffix = String(word.dropFirst(name.count))
+            guard !suffix.isEmpty else { return }
+            insertText(suffix, replacementRange: NSRange(location: end, length: 0))
+            if let r = suffix.range(of: "{}") {
+                let offset = (String(suffix[..<r.lowerBound]) as NSString).length + 1
+                setSelectedRange(NSRange(location: end + offset, length: 0))
+            }
+        case .environment where head.hasSuffix("\\begin{"):
+            // \begin{env → \begin{env}⏎  |⏎\end{env}
             let lineStart = ns.lineRange(for: NSRange(location: charRange.location, length: 0)).location
             let indent = String(ns.substring(with: NSRange(location: lineStart, length: charRange.location - lineStart))
                 .prefix { $0 == " " || $0 == "\t" })
-            text = word + "}\n" + indent + "  \n" + indent + "\\end{\(word)}"
-            caretOffset = (word as NSString).length + 2 + (indent as NSString).length + 2
-            let replace = NSRange(location: charRange.location, length: charRange.length + (hasBrace ? 1 : 0))
-            insertText(text, replacementRange: replace)
-            setSelectedRange(NSRange(location: charRange.location + caretOffset!, length: 0))
-            return
+            let hasBrace = after.hasPrefix("}")
+            let rest = "}\n" + indent + "  \n" + indent + "\\end{\(name)}"
+            insertText(rest, replacementRange: NSRange(location: end, length: hasBrace ? 1 : 0))
+            setSelectedRange(NSRange(location: end + 2 + (indent as NSString).length + 2, length: 0))
+        default:
+            // labels, citations, packages, \end{…}: close the argument and step past it
+            if after.hasPrefix("}") {
+                setSelectedRange(NSRange(location: end + 1, length: 0))
+            } else {
+                insertText("}", replacementRange: NSRange(location: end, length: 0))
+            }
         }
-        if ctx != .command { caretOffset = nil }
-        // skip a closing brace the auto-pairing already added
-        let after = ns.substring(from: NSMaxRange(charRange))
-        var replace = charRange
-        if ctx != .command, after.hasPrefix("}") { text += "}"; replace.length += 1 }
-        insertText(text, replacementRange: replace)
-        if let caretOffset { setSelectedRange(NSRange(location: charRange.location + caretOffset, length: 0)) }
     }
 
     // MARK: Editing helpers (undoable)

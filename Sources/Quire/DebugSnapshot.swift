@@ -38,6 +38,93 @@ enum DebugSnapshot {
         }
     }
 
+    /// QUIRE_COMPLETION_TEST=1: open the real completion list in an off-screen editor, press keys, print the results, quit.
+    static func completionSelfTest() {
+        guard ProcessInfo.processInfo.environment["QUIRE_COMPLETION_TEST"] != nil else { return }
+        setvbuf(stdout, nil, _IONBF, 0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { runCompletionCases() }
+    }
+
+    private static func runCompletionCases() {
+        let storage = NSTextStorage()
+        let lm = NSLayoutManager(); storage.addLayoutManager(lm)
+        let tc = NSTextContainer(size: NSSize(width: 600, height: 10_000)); lm.addTextContainer(tc)
+        let tv = LaTeXTextView(frame: NSRect(x: 0, y: 0, width: 600, height: 400), textContainer: tc)
+        let w = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 600, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+        w.contentView = tv
+        w.makeKeyAndOrderFront(nil)
+        w.makeFirstResponder(tv)
+        // (start text, caret, keys to press in the list, expected text, expected caret)
+        let cases: [(String, Int, [UInt16], String, Int)] = [
+            ("\\use", 4, [48], "\\usepackage{}", 12),
+            ("\\usepackage{math}", 16, [48], "\\usepackage{mathtools}", 22),
+            ("\\sec", 4, [125, 48], "\\section*{}", 10),
+            ("\\fr", 3, [36], "\\frac{}{}", 6),
+            ("\\begin{ite}", 10, [48], "\\begin{itemize}\n  \n\\end{itemize}", 18),
+            ("see \\ref{}", 9, [48], "see \\ref{sec:a}", 15),
+        ]
+        // typed letter by letter; the list must open by itself and keep working while typing
+        let typed: [(String, Int, String, String, Int)] = [
+            ("\\usepackage{}", 12, "math", "\\usepackage{mathtools}", 22),
+            ("", 0, "\\use", "\\usepackage{}", 12),
+        ]
+        tv.labelProvider = { ["sec:a"] }
+        var i = 0
+        var failures = 0
+        func key(_ code: UInt16) -> NSEvent {
+            let ch: String = code == 48 ? "\t" : code == 36 ? "\r" : String(UnicodeScalar(NSDownArrowFunctionKey)!)
+            return NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber,
+                                    context: nil, characters: ch, charactersIgnoringModifiers: ch, isARepeat: false, keyCode: code)!
+        }
+        var t = 0
+        func check(_ start: String, _ expText: String, _ expCaret: Int, then: @escaping () -> Void) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                let ok = tv.string == expText && tv.selectedRange().location == expCaret
+                if !ok { failures += 1 }
+                print(ok ? "ok  " : "FAIL", start.debugDescription, "→", tv.string.debugDescription, "caret", tv.selectedRange().location,
+                      ok ? "" : "(expected \(expText.debugDescription) caret \(expCaret))")
+                then()
+            }
+        }
+        func nextTyped() {
+            guard t < typed.count else { print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED"); exit(failures == 0 ? 0 : 1) }
+            let c = typed[t]; t += 1
+            tv.string = c.0
+            tv.setSelectedRange(NSRange(location: c.1, length: 0))
+            // one key every 150 ms, like fast typing, then Tab; posted from another thread like real key events,
+            // because the open completion list runs its own event loop
+            let keys = c.2.map(String.init) + ["\t"]
+            let box = EventBox(keys.map { k in
+                k == "\t" ? key(48)
+                    : NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber,
+                                       context: nil, characters: k, charactersIgnoringModifiers: k, isARepeat: false, keyCode: 0)!
+            })
+            Thread.detachNewThread {
+                for e in box.events { Thread.sleep(forTimeInterval: 0.15); box.post(e) }
+            }
+            let events = keys
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15 * Double(events.count) + 0.2) {
+                check("typed " + c.2, c.3, c.4, then: nextTyped)
+            }
+        }
+        func next() {
+            guard i < cases.count else { nextTyped(); return }
+            let c = cases[i]; i += 1
+            tv.string = c.0
+            tv.setSelectedRange(NSRange(location: c.1, length: 0))
+            for k in c.2 { NSApp.postEvent(key(k), atStart: false) }
+            tv.complete(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                let ok = tv.string == c.3 && tv.selectedRange().location == c.4
+                if !ok { failures += 1 }
+                print(ok ? "ok  " : "FAIL", c.0.debugDescription, "→", tv.string.debugDescription, "caret", tv.selectedRange().location,
+                      ok ? "" : "(expected \(c.3.debugDescription) caret \(c.4))")
+                next()
+            }
+        }
+        next()
+    }
+
     static func demo(_ ws: Workspace) {
         if ProcessInfo.processInfo.environment["QUIRE_DEMO"] == "reveal" {
             // same call a click on the error count makes
@@ -76,5 +163,18 @@ enum DebugSnapshot {
             try? rep.representation(using: .png, properties: [:])?
                 .write(to: dir.appendingPathComponent("window\(i)-\(tag).png"))
         }
+    }
+}
+
+/// Test helper: posts key events from a background thread (NSApplication.postEvent is safe on any thread).
+nonisolated private final class EventBox: @unchecked Sendable {
+    let events: [NSEvent]
+    let app: AnyObject
+    @MainActor init(_ events: [NSEvent]) { self.events = events; app = NSApp }
+    nonisolated func post(_ e: NSEvent) {
+        typealias Post = @convention(c) (AnyObject, Selector, NSEvent, Bool) -> Void
+        let sel = NSSelectorFromString("postEvent:atStart:")
+        guard let imp = class_getMethodImplementation(object_getClass(app), sel) else { return }
+        unsafeBitCast(imp, to: Post.self)(app, sel, e, false)
     }
 }
