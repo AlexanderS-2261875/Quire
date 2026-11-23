@@ -254,6 +254,8 @@ final class Workspace {
 
     // MARK: SyncTeX
 
+    let pdfSearch = PDFSearch()
+
     struct PDFTarget: Equatable { var spot: SyncTeX.PDFSpot; var token = UUID()
         static func == (a: PDFTarget, b: PDFTarget) -> Bool { a.token == b.token } }
     var pdfTarget: PDFTarget?

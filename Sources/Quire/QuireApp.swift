@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 @main
 struct QuireApp: App {
@@ -21,6 +22,16 @@ struct QuireApp: App {
                 Button("Smaller") { fontSize = max(fontSize - 1, 9) }.keyboardShortcut("-")
                 Divider()
             }
+            // Edit › Find: goes to whatever has the focus, the editor's find bar or the PDF search
+            CommandGroup(after: .textEditing) {
+                Menu("Find") {
+                    Button("Find…") { TextFinder.send(.showFindInterface) }.keyboardShortcut("f")
+                    Button("Find and Replace…") { TextFinder.send(.showReplaceInterface) }.keyboardShortcut("f", modifiers: [.command, .option, .shift])
+                    Button("Find Next") { TextFinder.send(.nextMatch) }.keyboardShortcut("g")
+                    Button("Find Previous") { TextFinder.send(.previousMatch) }.keyboardShortcut("g", modifiers: [.command, .shift])
+                    Button("Use Selection for Find") { TextFinder.send(.setSearchString) }.keyboardShortcut("e")
+                }
+            }
             CommandMenu("Format") {
                 Button("Bold") { ws?.wrap("\\textbf{", "}") }.keyboardShortcut("b")
                 Button("Italic") { ws?.wrap("\\textit{", "}") }.keyboardShortcut("i")
@@ -35,6 +46,7 @@ struct QuireApp: App {
             CommandMenu("Typeset") {
                 Button("Typeset") { ws?.compile() }.keyboardShortcut("r")
                 Button("Show in PDF") { ws?.showInPDF() }.keyboardShortcut("j", modifiers: [.command, .shift])
+                Button("Find in PDF…") { ws?.pdfSearch.open() }.keyboardShortcut("f", modifiers: [.command, .option])
                 Button("Show Log") { ws?.showLog = true }.keyboardShortcut("l", modifiers: [.command, .shift])
                 Divider()
                 Text("Engine")
@@ -55,5 +67,14 @@ struct QuireApp: App {
         }
 
         Settings { SettingsView() }
+    }
+}
+
+/// Sends a standard find action (the NSTextFinder protocol) to the focused view.
+enum TextFinder {
+    static func send(_ action: NSTextFinder.Action) {
+        let item = NSMenuItem()
+        item.tag = action.rawValue
+        NSApp.sendAction(#selector(NSResponder.performTextFinderAction(_:)), to: nil, from: item)
     }
 }

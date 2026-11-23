@@ -107,7 +107,10 @@ struct PreviewPane: View {
         ZStack {
             Color(nsColor: .underPageBackgroundColor)
             if ws.pdfURL != nil {
-                PDFPreview(workspace: ws, url: ws.pdfURL, version: ws.pdfVersion, target: ws.pdfTarget)
+                VStack(spacing: 0) {
+                    if ws.pdfSearch.isVisible { PDFSearchBar(search: ws.pdfSearch) }
+                    PDFPreview(workspace: ws, url: ws.pdfURL, version: ws.pdfVersion, target: ws.pdfTarget)
+                }
             } else if ws.isCompiling {
                 ProgressView("Typesetting…")
             } else {

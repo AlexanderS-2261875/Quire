@@ -136,7 +136,59 @@ enum DebugSnapshot {
         next()
     }
 
+    private static var pdfSearchDemoStarted = false
+
+    /// QUIRE_DEMO=pdfsearch: the Find menu action, then a real ⌘F key press, then typing, with the PDF focused.
+    private static func pdfSearchDemo(_ ws: Workspace) {
+        setvbuf(stdout, nil, _IONBF, 0)
+        guard let pdf = ws.pdfSearch.pdfView, let w = pdf.window else { print("pdfsearch: no PDF view"); exit(1) }
+        NSApp.activate(ignoringOtherApps: true)
+        w.makeKeyAndOrderFront(nil)
+        w.makeFirstResponder(pdf)
+        let s = ws.pdfSearch
+        func ev(_ chars: String, _ code: UInt16, _ mods: NSEvent.ModifierFlags = []) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: mods, timestamp: 0, windowNumber: w.windowNumber,
+                             context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)!
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            print("pdfsearch: active", NSApp.isActive, "key", NSApp.keyWindow === w, "PDF focused", w.firstResponder === pdf)
+            if let editor = ws.editor {
+                w.makeFirstResponder(editor)
+                TextFinder.send(.showFindInterface)
+                print("pdfsearch: 0. Find with the editor focused opens the editor's find bar:",
+                      editor.enclosingScrollView?.isFindBarVisible ?? false, "and not the PDF bar:", !s.isVisible)
+                editor.enclosingScrollView?.isFindBarVisible = false
+                w.makeFirstResponder(pdf)
+            }
+            TextFinder.send(.showFindInterface)
+            print("pdfsearch: 1. Find menu action opens the bar:", s.isVisible)
+            s.close()
+            w.makeFirstResponder(pdf)
+            let box = EventBox([ev("f", 3, .command)])
+            Thread.detachNewThread { Thread.sleep(forTimeInterval: 0.3); box.post(box.events[0]) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                print("pdfsearch: 2. real ⌘F key press opens the bar:", s.isVisible)
+                let typing = EventBox("series".map { ev(String($0), 0) } + [ev("\r", 36)])
+                Thread.detachNewThread { for e in typing.events { Thread.sleep(forTimeInterval: 0.2); typing.post(e) } }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                    let page = s.pdfView?.currentSelection?.pages.first.flatMap { s.pdfView?.document?.index(for: $0) }
+                    print("pdfsearch: 3. typed:", s.query.debugDescription, "status:", s.status,
+                          "selected:", (s.pdfView?.currentSelection?.string ?? "nil").debugDescription, "page", page.map { $0 + 1 } ?? -1,
+                          "highlighted:", s.pdfView?.highlightedSelections?.count ?? 0)
+                    capture(tag: "search")
+                    exit(0)
+                }
+            }
+        }
+    }
+
     static func demo(_ ws: Workspace) {
+        if ProcessInfo.processInfo.environment["QUIRE_DEMO"] == "pdfsearch" {
+            guard !pdfSearchDemoStarted else { return }
+            pdfSearchDemoStarted = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { pdfSearchDemo(ws) }
+            return
+        }
         if ProcessInfo.processInfo.environment["QUIRE_DEMO"] == "reveal" {
             // same call a click on the error count makes
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { ws.revealFirstError() }

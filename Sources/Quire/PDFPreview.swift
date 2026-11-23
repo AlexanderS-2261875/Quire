@@ -15,6 +15,8 @@ struct PDFPreview: NSViewRepresentable {
         v.pageShadowsEnabled = true
         v.backgroundColor = .underPageBackgroundColor
         v.onCommandClick = { [weak workspace] page, x, y in workspace?.jumpFromPDF(page: page, x: x, y: y) }
+        v.search = workspace.pdfSearch
+        workspace.pdfSearch.pdfView = v
         return v
     }
 
@@ -23,6 +25,7 @@ struct PDFPreview: NSViewRepresentable {
             context.coordinator.version = version
             context.coordinator.url = url
             v.reload(url)
+            workspace.pdfSearch.documentReloaded()
         }
         if let target, context.coordinator.target != target {
             context.coordinator.target = target
@@ -36,6 +39,20 @@ struct PDFPreview: NSViewRepresentable {
 
 final class SyncPDFView: PDFView {
     var onCommandClick: ((Int, Double, Double) -> Void)?
+    weak var search: PDFSearch?
+
+    // ⌘F, ⌘G and ⇧⌘G from the Edit › Find menu, while the PDF has the focus
+    override func performTextFinderAction(_ sender: Any?) {
+        guard let search else { return }
+        switch NSTextFinder.Action(rawValue: (sender as? NSMenuItem)?.tag ?? NSTextFinder.Action.showFindInterface.rawValue) {
+        case .nextMatch: search.isVisible ? search.next() : search.open()
+        case .previousMatch: search.isVisible ? search.previous() : search.open()
+        case .hideFindInterface: search.close()
+        default: search.open()
+        }
+    }
+
+    @objc func performFindPanelAction(_ sender: Any?) { performTextFinderAction(sender) }
     private var flashAnnotation: PDFAnnotation?
 
     /// Swaps in a freshly typeset PDF and keeps the reader where they were.
