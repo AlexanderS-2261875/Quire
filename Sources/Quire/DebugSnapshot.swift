@@ -59,7 +59,8 @@ enum DebugSnapshot {
             ("\\use", 4, [48], "\\usepackage{}", 12),
             ("\\usepackage{math}", 16, [48], "\\usepackage{mathtools}", 22),
             ("\\sec", 4, [125, 48], "\\section*{}", 10),
-            ("\\fr", 3, [36], "\\frac{}{}", 6),
+            // Return closes the list without inserting the suggestion, and starts a new line
+            ("\\fr", 3, [36], "\\fr\n", 4),
             ("\\begin{ite}", 10, [48], "\\begin{itemize}\n  \n\\end{itemize}", 18),
             ("see \\ref{}", 9, [48], "see \\ref{sec:a}", 15),
         ]
@@ -70,9 +71,13 @@ enum DebugSnapshot {
             ("\\usepackage{m}", 13, "⌫⇥", "re:^\\\\usepackage\\{[a-z0-9-]+\\}$", -1),
             ("see \\ref{s}", 10, "⌫⇥", "see \\ref{sec:a}", 15),
             ("", 0, "\\use⇥", "\\usepackage{}", 12),
-            // list open with a preview: Delete must remove characters, not bring the preview back
-            ("\\usepackage{mat}", 15, "h⌫⌫⌫", "\\usepackage{ma}", 14),
-            ("\\usepackage{}", 12, "m⌫⌫⌫⌫", "\\usepackage", 11),
+            // list open: every Delete removes a character (no preview in the text to absorb it)
+            ("\\usepackage{mat}", 15, "h⌫⌫⌫", "\\usepackage{m}", 13),
+            ("\\usepackage{}", 12, "m⌫⌫⌫⌫", "\\usepacka", 9),
+            // while the list is open nothing but the typed letters is in the text; Esc keeps them
+            ("\\usepackage{}", 12, "math", "\\usepackage{math}", 16),
+            ("\\usepackage{}", 12, "math⎋", "\\usepackage{math}", 16),
+            ("\\usepackage{}", 12, "math↩", "\\usepackage{math\n}", 17),
         ]
         tv.labelProvider = { ["sec:a"] }
         var i = 0
@@ -90,7 +95,7 @@ enum DebugSnapshot {
                         && tv.selectedRange().location == (tv.string as NSString).length
                     : tv.string == expText && tv.selectedRange().location == expCaret
                 if !ok { failures += 1 }
-                print(ok ? "ok  " : "FAIL", start.debugDescription, "→", tv.string.debugDescription, "caret", tv.selectedRange().location,
+                print(ok ? "ok  " : "FAIL", start.debugDescription, "→", tv.string.debugDescription, "caret", tv.selectedRange().location, "sel", tv.selectedRange().length,
                       ok ? "" : "(expected \(expText.debugDescription) caret \(expCaret))")
                 then()
             }
@@ -102,9 +107,11 @@ enum DebugSnapshot {
             tv.setSelectedRange(NSRange(location: c.1, length: 0))
             // one key every 150 ms, like fast typing, then Tab; posted from another thread like real key events,
             // because the open completion list runs its own event loop
-            let keys = c.2.map { $0 == "⇥" ? "\t" : String($0) }
+            let keys = c.2.map { $0 == "⇥" ? "\t" : $0 == "↩" ? "\r" : String($0) }
             let box = EventBox(keys.map { k in
-                k == "\t" ? key(48)
+                k == "\t" ? key(48) : k == "\r" ? key(36)
+                    : k == "⎋" ? NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber,
+                                                  context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!
                     : k == "⌫" ? NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber,
                                                   context: nil, characters: "\u{7f}", charactersIgnoringModifiers: "\u{7f}", isARepeat: false, keyCode: 51)!
                     : NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber,
@@ -115,7 +122,15 @@ enum DebugSnapshot {
             }
             let events = keys
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15 * Double(events.count) + 0.2) {
-                check("typed " + c.2, c.3, c.4, then: nextTyped)
+                // a case that ends on a letter leaves the list open: check, then close it with Esc
+                // (Esc with no list open would open one)
+                check("typed " + c.2, c.3, c.4) {
+                    guard c.2.last?.isLetter == true else { nextTyped(); return }
+                    let esc = EventBox([NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber,
+                                                         context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!])
+                    Thread.detachNewThread { esc.post(esc.events[0]) }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: nextTyped)
+                }
             }
         }
         func next() {

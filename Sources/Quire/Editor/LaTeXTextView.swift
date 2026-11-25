@@ -279,10 +279,17 @@ final class LaTeXTextView: NSTextView {
     override func insertCompletion(_ word: String, forPartialWordRange charRange: NSRange, movement: Int, isFinal flag: Bool) {
         let ctx = completionContext(for: charRange)
         let name = completionName(word, ctx)
-        // AppKit inserts a preview of the highlighted entry while the list is open and keeps track of it;
-        // let it place the name itself, so the preview is replaced rather than left behind.
+        // Only Tab puts a suggestion in the text. AppKit would otherwise preview the highlighted entry in the
+        // text while the list is open, and keep it on Return or a click elsewhere; hand it back what was typed.
+        let accept = flag && movement == NSTabTextMovement
+        if !accept {
+            let typed = NSMaxRange(charRange) <= (string as NSString).length ? (string as NSString).substring(with: charRange) : ""
+            super.insertCompletion(typed, forPartialWordRange: charRange, movement: movement, isFinal: flag)
+            // Return closes the list and still starts a new line
+            if flag, movement == NSReturnTextMovement { DispatchQueue.main.async { [weak self] in self?.insertNewline(nil) } }
+            return
+        }
         super.insertCompletion(name, forPartialWordRange: charRange, movement: movement, isFinal: flag)
-        guard flag, movement == NSReturnTextMovement || movement == NSTabTextMovement else { return }
 
         let ns = string as NSString
         let end = charRange.location + (name as NSString).length
