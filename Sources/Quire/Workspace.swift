@@ -31,6 +31,10 @@ final class Workspace {
         goToObserver = NotificationCenter.default.addObserver(forName: Self.goToLine, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.takePendingLine() }
         }
+        saveObserver = NotificationCenter.default.addObserver(forName: TeXDocument.didWrite, object: nil, queue: .main) { [weak self] note in
+            let written = note.object as? String
+            MainActor.assumeIsolated { self?.documentWritten(written) }
+        }
     }
 
     func textDidChange() {
@@ -38,7 +42,6 @@ final class Workspace {
         text = editor.string
         version += 1
         if !findings.isEmpty { refreshMarks() }
-        scheduleAutoCompile()
         scheduleGhostCompletion()
     }
 
@@ -126,7 +129,9 @@ final class Workspace {
     var pdfVersion = 0
     var showLog = false
     private var compiledSource: URL?
-    private var autoCompileTask: Task<Void, Never>?
+    private var compiledVersion = -1
+    private var saveObserver: NSObjectProtocol?
+    private var saveCheck: Task<Void, Never>?
 
     var engine: Engine {
         if let m = text.range(of: #"%\s*!T[eE]X\s+(TS-)?program\s*=\s*(\w+)"#, options: .regularExpression) {
@@ -175,18 +180,29 @@ final class Workspace {
         return name.isEmpty ? nil : dir.appendingPathComponent(name).standardizedFileURL
     }
 
-    private func scheduleAutoCompile() {
-        autoCompileTask?.cancel()
-        guard UserDefaults.standard.object(forKey: "autoCompile") as? Bool ?? true else { return }
-        autoCompileTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1.2))
-            guard !Task.isCancelled else { return }
-            self?.compile()
+    /// Some document was written to disk. Typeset this one if it was this document, it changed since the
+    /// last typeset, and it was a real save (⌘S): an autosave leaves the document marked as edited.
+    private func documentWritten(_ written: String?) {
+        guard UserDefaults.standard.object(forKey: "typesetOnSave") as? Bool ?? true,
+              let editor, written == editor.string, version != compiledVersion else { return }
+        let doc = editor.window?.windowController?.document as? NSDocument
+            ?? fileURL.flatMap { NSDocumentController.shared.document(for: $0) }
+        saveCheck?.cancel()
+        saveCheck = Task { [weak self] in
+            // the edited flag is cleared once the write finishes
+            for _ in 0..<30 {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled, let self else { return }
+                if doc?.isDocumentEdited == false {
+                    if version != compiledVersion { compile() }
+                    return
+                }
+            }
         }
     }
 
     func compile() {
-        autoCompileTask?.cancel()
+        saveCheck?.cancel()
         let root = rootFile
         if let root, let fileURL, let doc = NSDocumentController.shared.document(for: fileURL), doc.isDocumentEdited {
             // the main file reads this one from disk: save it first
@@ -202,6 +218,7 @@ final class Workspace {
 
     private func runCompile(root: URL?) {
         let snapshot = editor?.string ?? text
+        compiledVersion = version
         let engine = self.engine
         isCompiling = true
         compileGeneration += 1

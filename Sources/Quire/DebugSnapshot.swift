@@ -182,7 +182,46 @@ enum DebugSnapshot {
         }
     }
 
+    /// QUIRE_DEMO=save: typing and autosaves must not typeset; ⌘S must, once.
+    private static func saveDemo(_ ws: Workspace) {
+        setvbuf(stdout, nil, _IONBF, 0)
+        guard let tv = ws.editor, let w = tv.window, let doc = w.windowController?.document as? NSDocument else {
+            print("save: no editor/document"); exit(1)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        w.makeKeyAndOrderFront(nil)
+        w.makeFirstResponder(tv)
+        let start = ws.pdfVersion
+        tv.setSelectedRange(NSRange(location: (tv.string as NSString).length, length: 0))
+        tv.insertText("\n% typed\n", replacementRange: tv.selectedRange())
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            print("save: 1. typing alone typesets nothing:", ws.pdfVersion == start, "edited", doc.isDocumentEdited)
+            doc.autosave(withImplicitCancellability: false) { _ in }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                print("save: 2. autosave typesets nothing:", ws.pdfVersion == start, "edited", doc.isDocumentEdited)
+                let cmdS = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+                                            windowNumber: w.windowNumber, context: nil, characters: "s",
+                                            charactersIgnoringModifiers: "s", isARepeat: false, keyCode: 1)!
+                let box = EventBox([cmdS])
+                Thread.detachNewThread { Thread.sleep(forTimeInterval: 0.2); box.post(box.events[0]) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+                    print("save: 3. ⌘S typesets once:", ws.pdfVersion == start + 1, "(\(ws.pdfVersion - start))", "edited", doc.isDocumentEdited)
+                    let after = ws.pdfVersion
+                    Thread.detachNewThread { Thread.sleep(forTimeInterval: 0.2); box.post(box.events[0]) }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                        print("save: 4. ⌘S without changes typesets nothing:", ws.pdfVersion == after)
+                        exit(0)
+                    }
+                }
+            }
+        }
+    }
+
     static func demo(_ ws: Workspace) {
+        if ProcessInfo.processInfo.environment["QUIRE_DEMO"] == "save" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) { saveDemo(ws) }
+            return
+        }
         if ProcessInfo.processInfo.environment["QUIRE_DEMO"] == "pdfsearch" {
             guard !pdfSearchDemoStarted else { return }
             pdfSearchDemoStarted = true

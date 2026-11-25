@@ -13,7 +13,7 @@ struct SettingsView: View {
 
 struct EditorSettings: View {
     @AppStorage("fontSize") private var fontSize = 14.0
-    @AppStorage("autoCompile") private var autoCompile = true
+    @AppStorage("typesetOnSave") private var typesetOnSave = true
     @AppStorage("copyPDF") private var copyPDF = true
     @AppStorage("engine") private var engine = Engine.pdflatex.rawValue
 
@@ -26,7 +26,7 @@ struct EditorSettings: View {
                 Picker("Default engine", selection: $engine) {
                     ForEach(Engine.allCases) { Text($0.label).tag($0.rawValue) }
                 }
-                Toggle("Typeset automatically while typing", isOn: $autoCompile)
+                Toggle("Typeset when saving (⌘S)", isOn: $typesetOnSave)
                 Toggle("Save the PDF next to the .tex file", isOn: $copyPDF)
                 LabeledContent("TeX distribution") {
                     Text(TeX.find("latexmk").map { "latexmk at \(($0 as NSString).deletingLastPathComponent)" }

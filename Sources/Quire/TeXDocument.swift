@@ -20,8 +20,13 @@ nonisolated struct TeXDocument: FileDocument {
         text = String(decoding: data, as: UTF8.self)
     }
 
+    /// Posted on the main thread with the written text whenever a document is written (saves and autosaves).
+    static let didWrite = Notification.Name("QuireDocumentDidWrite")
+
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        FileWrapper(regularFileWithContents: Data(text.utf8))
+        let written = text
+        DispatchQueue.main.async { NotificationCenter.default.post(name: TeXDocument.didWrite, object: written) }
+        return FileWrapper(regularFileWithContents: Data(text.utf8))
     }
 
     static let template = #"""

@@ -4,7 +4,7 @@ A native LaTeX editor for macOS, with AI that writes, edits, reviews and fixes a
 
 ## Writing LaTeX
 
-- **Live preview**: typesets as you pause typing (latexmk with pdfLaTeX, XeLaTeX or LuaLaTeX) and keeps your place in the PDF. You don't need to save first.
+- **Preview on save**: typesets when you save with ⌘S, or any time with ⌘R (latexmk with pdfLaTeX, XeLaTeX or LuaLaTeX), and keeps your place in the PDF. Autosaves don't trigger it.
 - **SyncTeX**: ⌘⇧J shows the cursor's line in the PDF; ⌘-click the PDF to jump back to the source.
 - **Errors you can act on**: errors and warnings are listed under the editor with line numbers and a red dot in the gutter. Click to jump, or use **Fix with AI**.
 - **Editor that knows LaTeX**: syntax colouring, line numbers, auto-closing `{}` `[]` `$$`, `\begin{env}` + ⏎ closes the environment, `\item` continues lists.
