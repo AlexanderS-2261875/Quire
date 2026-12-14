@@ -8,6 +8,7 @@ struct EditorView: View {
     @AppStorage("fontSize") private var fontSize = 14.0
     @AppStorage("showPreview") private var showPreview = true
     @AppStorage("showAI") private var showAI = true
+    @Environment(\.openWindow) private var openWindow
 
     init(document: Binding<TeXDocument>, fileURL: URL?) {
         _document = document
@@ -47,7 +48,17 @@ struct EditorView: View {
         .toolbar { toolbar }
         .navigationSubtitle(subtitle)
         .focusedSceneValue(\.workspace, ws)
-        .onChange(of: fileURL) { ws.fileURL = fileURL; ws.compile() }
+        .onChange(of: fileURL) {
+            ws.fileURL = fileURL
+            if let fileURL { RecentStore.shared.note(fileURL) }
+            ws.compile()
+        }
+        .onAppear {
+            if let fileURL { RecentStore.shared.note(fileURL) }
+            Welcome.open = { [openWindow] in openWindow(id: Welcome.id) }
+        }
+        // closing the last document brings the welcome window back
+        .onDisappear { Welcome.showIfNoDocuments() }
         .sheet(isPresented: $ws.showLog) { LogSheet(ws: ws) }
     }
 

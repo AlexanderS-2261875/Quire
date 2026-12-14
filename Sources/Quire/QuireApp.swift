@@ -7,6 +7,8 @@ struct QuireApp: App {
     @AppStorage("fontSize") private var fontSize = 14.0
     @AppStorage("showAI") private var showAI = true
     @AppStorage("autocomplete") private var autocomplete = false
+    @NSApplicationDelegateAdaptor(QuireAppDelegate.self) private var appDelegate
+    @Environment(\.openWindow) private var openWindow
 
     init() { DebugSnapshot.start(); DebugSnapshot.aiSelfTest(); DebugSnapshot.completionSelfTest() }
 
@@ -16,6 +18,10 @@ struct QuireApp: App {
         }
         .defaultSize(width: 1400, height: 900)
         .commands {
+            CommandGroup(before: .windowList) {
+                Button("Welcome to Quire") { openWindow(id: Welcome.id) }.keyboardShortcut("1", modifiers: [.command, .shift])
+                Divider()
+            }
             CommandGroup(after: .toolbar) {
                 Button("Actual Size") { fontSize = 14 }.keyboardShortcut("0")
                 Button("Bigger") { fontSize = min(fontSize + 1, 32) }.keyboardShortcut("+")
@@ -65,6 +71,13 @@ struct QuireApp: App {
                 Toggle("Show AI Panel", isOn: $showAI).keyboardShortcut("i", modifiers: [.command, .option])
             }
         }
+
+        Window("Welcome to Quire", id: Welcome.id) { WelcomeView() }
+            .windowStyle(.hiddenTitleBar)
+            .windowResizability(.contentSize)
+            .defaultPosition(.center)
+            .restorationBehavior(.disabled)
+            .defaultLaunchBehavior(.presented)
 
         Settings { SettingsView() }
     }
