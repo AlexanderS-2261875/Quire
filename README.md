@@ -21,14 +21,15 @@ A native LaTeX editor for macOS, with AI that writes, edits, reviews and fixes a
 | **⌘⇧R Review** | Comments on writing, maths, LaTeX practice, or a referee-style read. Each comment is anchored to the text (underlined in the editor) and comes with a fix you can apply in one click. |
 | **Chat** | Ask about your document. LaTeX in answers can be inserted or replace the selection in one click. |
 | **Fix with AI** | Sends the compile error plus the surrounding lines and proposes a minimal fix as a diff. |
-| **Autocomplete** | Optional ghost text as you type. Tab accepts, Esc dismisses. |
+| **Autocomplete** | Optional ghost text when you pause at the end of a word or sentence (never in math or comments). Tab accepts, ⌥Tab takes one word, Esc dismisses. Free and on-device with Apple Intelligence; local code models get fill-in-the-middle; cloud models get the saved document as a cached prefix. |
 
 ### Any model
 
 Settings → Models. Add as many as you like, then choose which one does writing, review and autocomplete:
 
+- **Apple Intelligence**: the on-device model in macOS 26. Free, private, no key; the default for autocomplete
 - **Anthropic**: Claude Opus 5.5, Sonnet 5.5, Haiku 5.5
-- **OpenAI-compatible**: OpenAI, OpenRouter, Mistral, Groq, DeepSeek, Together, and local servers like **Ollama**, **LM Studio**, vLLM
+- **OpenAI-compatible**: OpenAI, OpenRouter, Mistral, Groq, DeepSeek, Together, and local servers like **Ollama**, **LM Studio**, vLLM (autocomplete uses fill-in-the-middle there; try `qwen2.5-coder:1.5b`)
 - **Google Gemini**
 - **Any command-line tool** that reads a prompt on stdin, for example `claude -p` (uses your Claude subscription, no API key), `llm`, `ollama run …`
 

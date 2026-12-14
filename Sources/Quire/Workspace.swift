@@ -183,6 +183,7 @@ final class Workspace {
     /// Some document was written to disk. Typeset this one if it was this document, it changed since the
     /// last typeset, and it was a real save (⌘S): an autosave leaves the document marked as edited.
     private func documentWritten(_ written: String?) {
+        if let written, written == editor?.string { savedText = written }
         guard UserDefaults.standard.object(forKey: "typesetOnSave") as? Bool ?? true,
               let editor, written == editor.string, version != compiledVersion else { return }
         let doc = editor.window?.windowController?.document as? NSDocument
@@ -591,6 +592,9 @@ final class Workspace {
     // MARK: AI · ghost autocomplete
 
     private var ghostTask: Task<Void, Never>?
+    /// The document as last saved: what cloud models get as their cached context.
+    /// It only changes on save, so the cache stays warm while typing.
+    private var savedText: String?
 
     private func scheduleGhostCompletion() {
         ghostTask?.cancel()
@@ -598,24 +602,72 @@ final class Workspace {
               let profile = store.profile(for: .complete), profile.isReady, inline == nil else { return }
         let sel = editor.selectedRange()
         let ns = editor.string as NSString
-        guard sel.length == 0, sel.location > 0 else { return }
-        // only at the end of a line, or before whitespace / a closing brace
-        if sel.location < ns.length {
-            let next = ns.character(at: sel.location)
-            guard [10, 32, 9, 125, 93, 36].contains(next) else { return }
-        }
+        guard sel.length == 0, Self.suggestionFits(ns, at: sel.location) else { return }
         let v = version
+        let loc = sel.location
+        if savedText == nil { savedText = editor.string }
+        let document = savedText
+        let outlineText = outline.map { String(repeating: "  ", count: max(0, $0.level - 1)) + $0.title }.joined(separator: "\n")
         ghostTask = Task {
-            try? await Task.sleep(for: .milliseconds(650))
+            try? await Task.sleep(for: .milliseconds(profile.kind == .apple || profile.isLocal ? 400 : 650))
             guard !Task.isCancelled, v == version else { return }
-            let before = ns.substring(with: NSRange(location: max(0, sel.location - 4000), length: min(4000, sel.location)))
-            let after = ns.substring(with: NSRange(location: sel.location, length: min(1200, ns.length - sel.location)))
-            guard let raw = try? await LLM.complete(profile, AIService.completionRequest(before: before, after: after)),
-                  !Task.isCancelled, v == version else { return }
-            var s = AIService.stripFences(raw)
-            if before.hasSuffix(" ") || before.hasSuffix("\n") { s = String(s.drop { $0 == " " }) }
-            self.editor?.showGhost(s.trimmingCharacters(in: .newlines), at: sel.location)
+            let before = ns.substring(with: NSRange(location: max(0, loc - 8000), length: min(8000, loc)))
+            let after = ns.substring(with: NSRange(location: loc, length: min(2000, ns.length - loc)))
+            let req = AIService.completionRequest(before: before, after: after, outline: outlineText,
+                                                  document: document, profile: profile)
+            guard let raw = try? await LLM.complete(profile, req), !Task.isCancelled, v == version,
+                  self.editor?.ghost == nil else { return }
+            let s = AIService.cleanSuggestion(raw, before: before)
+            self.editor?.showGhost(s, at: loc)
         }
+    }
+
+    /// Suggest only where a suggestion makes sense: at the end of a word or sentence, with nothing but
+    /// whitespace or a closing bracket after the cursor, and never in math, a comment or a command name.
+    static func suggestionFits(_ ns: NSString, at loc: Int) -> Bool {
+        guard loc > 0 else { return false }
+        if loc < ns.length {
+            let next = ns.character(at: loc)
+            guard [10, 32, 9, 125, 93].contains(next) else { return false } // \n space tab } ]
+        }
+        let prev = Character(UnicodeScalar(ns.character(at: loc - 1)) ?? " ")
+        // just after a space or punctuation, i.e. a word was just finished
+        guard prev == " " || ",.;:!?)".contains(prev) else { return false }
+        let lineRange = ns.lineRange(for: NSRange(location: loc - 1, length: 0))
+        let line = ns.substring(with: NSRange(location: lineRange.location, length: loc - lineRange.location))
+        // a blank or nearly empty line, a comment, or a line of preamble commands
+        guard line.trimmingCharacters(in: .whitespaces).count >= 3 else { return false }
+        if line.range(of: #"(^|[^\\])%"#, options: .regularExpression) != nil { return false }
+        if line.trimmingCharacters(in: .whitespaces).hasPrefix("\\") && !line.contains(" ") { return false }
+        // in the preamble
+        let head = ns.substring(to: loc)
+        if head.contains("\\documentclass") && !head.contains("\\begin{document}") { return false }
+        return !inMath(head)
+    }
+
+    /// Whether the end of `head` is inside math: $…$, \(…\), \[…\] or a display-math environment.
+    static func inMath(_ head: String) -> Bool {
+        // a line break \\[4pt] is not display math: blank out escaped backslashes first
+        let tail = String(head.suffix(4000)).replacingOccurrences(of: "\\\\", with: "  ")
+        // display environments
+        let envs = "equation|align|gather|multline|eqnarray|displaymath|math|flalign|alignat"
+        let open = tail.ranges(of: try! Regex("\\\\begin\\{(\(envs))\\*?\\}")).last?.lowerBound
+        let close = tail.ranges(of: try! Regex("\\\\end\\{(\(envs))\\*?\\}")).last?.lowerBound
+        if let o = open, close == nil || close! < o { return true }
+        if let o = tail.range(of: "\\[", options: .backwards)?.lowerBound,
+           tail.range(of: "\\]", options: .backwards).map({ $0.lowerBound < o }) ?? true { return true }
+        if let o = tail.range(of: "\\(", options: .backwards)?.lowerBound,
+           tail.range(of: "\\)", options: .backwards).map({ $0.lowerBound < o }) ?? true { return true }
+        // inline $…$: count unescaped dollars in the current paragraph
+        let para = tail.components(separatedBy: "\n\n").last ?? tail
+        var dollars = 0
+        var escaped = false
+        for c in para {
+            if c == "\\" { escaped.toggle(); continue }
+            if c == "$" && !escaped { dollars += 1 }
+            escaped = false
+        }
+        return dollars % 2 == 1
     }
 }
 

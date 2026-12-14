@@ -76,14 +76,64 @@ enum AIService {
 
     // MARK: Autocomplete
 
-    static func completionRequest(before: String, after: String) -> LLMRequest {
-        let system = """
+    /// The autocomplete request, shaped for the provider:
+    /// - Apple's on-device model has a small context, so it gets the outline and the passage around the cursor;
+    /// - local code models get a fill-in-the-middle request (text before and after the cursor);
+    /// - cloud models get the saved document as a cached block, plus the live text around the cursor.
+    static func completionRequest(before: String, after: String, outline: String, document: String?,
+                                  profile: ModelProfile) -> LLMRequest {
+        let rules = """
         You are an autocomplete engine inside a LaTeX editor. Continue the text at ⟨CURSOR⟩. \
-        Reply with ONLY the text to insert: at most one sentence or one line of LaTeX, no explanations, no code fences. \
-        If the cursor is mid-word, start with the rest of that word. If nothing sensible fits, reply with nothing.
+        Reply with ONLY the text to insert: the rest of the current sentence, or at most one short sentence, \
+        in the language and style of the text. No explanations, no code fences, don't repeat text before the cursor. \
+        If nothing sensible fits, reply with nothing.
         """
-        return LLMRequest(system: system, turns: [ChatTurn(role: .user, text: "\(before)⟨CURSOR⟩\(after)")],
-                          maxTokens: 200, quick: true)
+        if profile.usesFillInMiddle {
+            var r = LLMRequest(system: "", turns: [], maxTokens: 48, quick: true)
+            r.fill = (String(before.suffix(6000)), String(after.prefix(2000)))
+            return r
+        }
+        if profile.kind == .apple {
+            let user = """
+            Outline: \(outline.isEmpty ? "(none)" : String(outline.prefix(1200)))
+
+            Text:
+            \(before.suffix(1800))⟨CURSOR⟩\(after.prefix(300))
+            """
+            return LLMRequest(system: rules, turns: [ChatTurn(role: .user, text: user)], maxTokens: 40, quick: true)
+        }
+        var r = LLMRequest(system: rules + " The whole document (as last saved) follows for context; the live text around the cursor is in the message.",
+                           turns: [ChatTurn(role: .user, text: "\(before.suffix(4000))⟨CURSOR⟩\(after.prefix(1200))")],
+                           maxTokens: 80, quick: true)
+        if let document, !document.isEmpty, document.count < 400_000 {
+            r.document = "<document>\n\(document)\n</document>"
+        }
+        return r
+    }
+
+    /// Cleans a suggestion: no fences, no echo of the text before the cursor, at most one sentence.
+    static func cleanSuggestion(_ raw: String, before: String) -> String {
+        var s = stripFences(raw).replacingOccurrences(of: "⟨CURSOR⟩", with: "")
+        // the model sometimes repeats the end of the text first
+        let tail = String(before.suffix(300)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let start = s.trimmingCharacters(in: .whitespaces)
+        for n in stride(from: min(tail.count, start.count), through: 8, by: -1) {
+            let t = String(tail.suffix(n))
+            // only cut at a word boundary of the text before the cursor
+            let i = tail.index(tail.endIndex, offsetBy: -n)
+            guard i == tail.startIndex || !tail[tail.index(before: i)].isLetter else { continue }
+            if start.hasPrefix(t) { s = String(start.dropFirst(n)); break }
+        }
+        if let r = s.range(of: "\n\n") { s = String(s[..<r.lowerBound]) }
+        // stop after the first finished sentence
+        if let r = s.range(of: #"[.!?](\s|$)"#, options: .regularExpression) {
+            s = String(s[..<s.index(after: r.lowerBound)])
+        }
+        if before.hasSuffix(" ") || before.hasSuffix("\n") { s = String(s.drop { $0 == " " }) }
+        else if let last = before.last, ",.;:!?".contains(last), let first = s.first, first.isLetter {
+            s = " " + s // after punctuation the next word needs a space
+        }
+        return s.trimmingCharacters(in: .newlines)
     }
 
     // MARK: Review

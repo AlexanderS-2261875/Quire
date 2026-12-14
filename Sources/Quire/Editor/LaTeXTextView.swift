@@ -65,11 +65,29 @@ final class LaTeXTextView: NSTextView {
         return true
     }
 
+    /// Accepts only the next word of the suggestion (⌥Tab).
+    func acceptGhostWord() -> Bool {
+        guard let g = ghost else { return false }
+        let lead = g.prefix { $0 == " " || $0 == "\n" }
+        let word = g.dropFirst(lead.count).prefix { $0 != " " && $0 != "\n" }
+        let take = String(lead + word)
+        let rest = String(g.dropFirst(take.count))
+        clearGhost()
+        insertText(take, replacementRange: selectedRange())
+        if !rest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            ghost = rest
+            ghostLocation = selectedRange().location
+            layoutGhost()
+        }
+        return true
+    }
+
     // MARK: Keys
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 48, event.modifierFlags.intersection([.shift, .command, .option, .control]).isEmpty,
-           acceptGhost() { return } // Tab
+        let mods = event.modifierFlags.intersection([.shift, .command, .option, .control])
+        if event.keyCode == 48, mods.isEmpty, acceptGhost() { return } // Tab
+        if event.keyCode == 48, mods == .option, acceptGhostWord() { return } // ⌥Tab
         if event.keyCode == 53 { // Esc
             if ghost != nil { clearGhost(); return }
             if onEscape?() == true { return }

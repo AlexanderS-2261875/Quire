@@ -1,13 +1,15 @@
 import Foundation
 import Security
+import FoundationModels
 
 // MARK: - Model profiles
 
 enum ProviderKind: String, Codable, CaseIterable, Identifiable {
-    case anthropic, openAI, gemini, command
+    case apple, anthropic, openAI, gemini, command
     var id: String { rawValue }
     var label: String {
         switch self {
+        case .apple: "Apple Intelligence (on this Mac)"
         case .anthropic: "Anthropic (Claude API)"
         case .openAI: "OpenAI-compatible"
         case .gemini: "Google Gemini"
@@ -26,11 +28,17 @@ struct ModelProfile: Codable, Identifiable, Hashable {
     var baseURL: String = ""
     /// For `.command`: a shell command that reads the prompt on stdin and writes the answer to stdout.
     var command: String = ""
+    /// For local OpenAI-compatible servers: send autocomplete as a fill-in-the-middle request
+    /// (text before and after the cursor) instead of a chat prompt. `nil` means on for local servers.
+    var fillInMiddle: Bool?
+
+    var isLocal: Bool { baseURL.contains("localhost") || baseURL.contains("127.0.0.1") }
+    var usesFillInMiddle: Bool { kind == .openAI && (fillInMiddle ?? isLocal) }
 
     var usesKey: Bool {
         switch kind {
-        case .command: false
-        case .openAI: !(baseURL.contains("localhost") || baseURL.contains("127.0.0.1"))
+        case .command, .apple: false
+        case .openAI: !isLocal
         default: true
         }
     }
@@ -38,17 +46,20 @@ struct ModelProfile: Codable, Identifiable, Hashable {
     var isReady: Bool {
         switch kind {
         case .command: !command.isEmpty
+        case .apple: AppleModel.isAvailable
         default: !model.isEmpty && (!usesKey || !apiKey.isEmpty)
         }
     }
     var subtitle: String {
         switch kind {
         case .command: command
+        case .apple: "On-device · free · private"
         default: model.isEmpty ? kind.label : model
         }
     }
 
     static let presets: [ModelProfile] = [
+        ModelProfile(name: "Apple Intelligence (on this Mac)", kind: .apple),
         ModelProfile(name: "Claude Code (your subscription)", kind: .command, command: #"claude -p --tools """#),
         ModelProfile(name: "Claude Opus 5.5", kind: .anthropic, model: "claude-opus-5-5", baseURL: "https://api.anthropic.com"),
         ModelProfile(name: "Claude Sonnet 5.5", kind: .anthropic, model: "claude-sonnet-5-5", baseURL: "https://api.anthropic.com"),
@@ -87,7 +98,7 @@ final class ModelStore {
         if let data = d.data(forKey: "profiles"), let p = try? JSONDecoder().decode([ModelProfile].self, from: data), !p.isEmpty {
             profiles = p
         } else {
-            let names = ["Claude Code (your subscription)", "Claude Opus 5.5", "Claude Haiku 5.5", "Ollama (local)"]
+            let names = ["Apple Intelligence (on this Mac)", "Claude Code (your subscription)", "Claude Opus 5.5", "Claude Haiku 5.5", "Ollama (local)"]
             profiles = names.compactMap { n in ModelProfile.presets.first { $0.name == n } }.map { var p = $0; p.id = UUID(); return p }
         }
         if let data = d.data(forKey: "roles"), let r = try? JSONDecoder().decode([AIRole: UUID].self, from: data) {
@@ -95,9 +106,22 @@ final class ModelStore {
         } else {
             roles = [:]
         }
-        if roles[.write] == nil { roles[.write] = profiles.first?.id }
-        if roles[.review] == nil { roles[.review] = profiles.first?.id }
-        if roles[.complete] == nil { roles[.complete] = (profiles.first { $0.model.contains("haiku") } ?? profiles.first)?.id }
+        // existing setups get the on-device model once, as the free default for autocomplete
+        if !d.bool(forKey: "addedAppleModel") {
+            d.set(true, forKey: "addedAppleModel")
+            if !profiles.contains(where: { $0.kind == .apple }), var apple = ModelProfile.presets.first(where: { $0.kind == .apple }) {
+                apple.id = UUID()
+                profiles.insert(apple, at: 0)
+            }
+            if AppleModel.isAvailable { roles[.complete] = profiles.first { $0.kind == .apple }?.id }
+        }
+        let general = profiles.first { $0.kind != .apple } ?? profiles.first
+        if roles[.write] == nil { roles[.write] = general?.id }
+        if roles[.review] == nil { roles[.review] = general?.id }
+        if roles[.complete] == nil {
+            roles[.complete] = (AppleModel.isAvailable ? profiles.first { $0.kind == .apple } : nil)?.id
+                ?? (profiles.first { $0.model.contains("haiku") } ?? general)?.id
+        }
     }
 
     private func save() {
@@ -151,6 +175,11 @@ struct LLMRequest {
     var maxTokens = 16000
     /// Short, latency-sensitive requests (autocomplete).
     var quick = false
+    /// A large, rarely changing block (the whole document) sent before the turns.
+    /// Anthropic caches it explicitly; OpenAI and Gemini cache such a stable prefix on their own.
+    var document: String?
+    /// Text before and after the cursor, for providers that do fill-in-the-middle.
+    var fill: (prefix: String, suffix: String)?
 }
 
 struct LLMError: LocalizedError {
@@ -164,6 +193,9 @@ enum LLM {
             let task = Task {
                 do {
                     switch profile.kind {
+                    case .apple: try await AppleModel.respond(req, continuation)
+                    case .openAI where req.fill != nil && profile.usesFillInMiddle:
+                        try await fillInMiddle(profile, req, continuation)
                     case .anthropic: try await anthropic(profile, req, continuation)
                     case .openAI: try await openAI(profile, req, continuation)
                     case .gemini: try await gemini(profile, req, continuation)
@@ -239,7 +271,7 @@ enum LLM {
         let base = trimmed(p.baseURL.isEmpty ? "https://api.anthropic.com" : p.baseURL)
         var body: [String: Any] = [
             "model": p.model, "max_tokens": req.quick ? 1024 : req.maxTokens, "stream": true,
-            "system": req.system,
+            "system": anthropicSystem(req),
             "messages": req.turns.map { ["role": $0.role.rawValue, "content": $0.text] },
         ]
         if req.quick { body["output_config"] = ["effort": "low"] }
@@ -269,11 +301,67 @@ enum LLM {
         }
     }
 
+    /// The system prompt, with the document as a separately cached block: later requests only pay for what changed.
+    private static func anthropicSystem(_ req: LLMRequest) -> Any {
+        guard let doc = req.document else { return req.system }
+        return [
+            ["type": "text", "text": req.system],
+            ["type": "text", "text": doc, "cache_control": ["type": "ephemeral"]],
+        ]
+    }
+
+    /// Other providers get the document at the start of the system prompt, so the prefix stays the same between requests.
+    private static func plainSystem(_ req: LLMRequest) -> String {
+        guard let doc = req.document else { return req.system }
+        return doc + "\n\n" + req.system
+    }
+
+    // Fill-in-the-middle for local models (Ollama, LM Studio, llama.cpp, vLLM)
+    private static func fillInMiddle(_ p: ModelProfile, _ req: LLMRequest,
+                                     _ out: AsyncThrowingStream<String, Error>.Continuation) async throws {
+        guard let fill = req.fill else { return }
+        let base = trimmed(p.baseURL)
+        var headers: [String: String] = [:]
+        if !p.apiKey.isEmpty { headers["authorization"] = "Bearer \(p.apiKey)" }
+        let stops = ["\n\n", "\\section", "\\subsection", "\\end{document}"]
+        if base.contains(":11434") {
+            // Ollama's own API applies the model's fill-in-the-middle template
+            let root = base.hasSuffix("/v1") ? String(base.dropLast(3)) : base
+            let body: [String: Any] = [
+                "model": p.model, "prompt": fill.prefix, "suffix": fill.suffix, "stream": true,
+                "options": ["temperature": 0.2, "num_predict": req.maxTokens, "stop": stops],
+            ]
+            let (bytes, response) = try await URLSession.shared.bytes(for: try post("\(root)/api/generate", headers: headers, body: body))
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                var b = ""
+                for try await line in bytes.lines { b += line; if b.count > 4000 { break } }
+                throw LLMError(message: "HTTP \(http.statusCode): \(errorMessage(b))")
+            }
+            for try await line in bytes.lines {
+                try Task.checkCancellation()
+                guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
+                if let e = obj["error"] as? String { throw LLMError(message: e) }
+                if let t = obj["response"] as? String { out.yield(t) }
+                if obj["done"] as? Bool == true { break }
+            }
+            return
+        }
+        // OpenAI-style completions with a suffix (LM Studio, llama.cpp server, vLLM)
+        let body: [String: Any] = [
+            "model": p.model, "prompt": fill.prefix, "suffix": fill.suffix, "stream": true,
+            "max_tokens": req.maxTokens, "temperature": 0.2, "stop": stops,
+        ]
+        try await events(try post("\(base)/completions", headers: headers, body: body)) { e in
+            if let err = e["error"] as? [String: Any] { throw LLMError(message: err["message"] as? String ?? "Error") }
+            if let c = (e["choices"] as? [[String: Any]])?.first, let t = c["text"] as? String { out.yield(t) }
+        }
+    }
+
     // OpenAI chat completions (and every server that speaks it)
     private static func openAI(_ p: ModelProfile, _ req: LLMRequest,
                                _ out: AsyncThrowingStream<String, Error>.Continuation) async throws {
         let base = trimmed(p.baseURL)
-        var messages: [[String: Any]] = [["role": "system", "content": req.system]]
+        var messages: [[String: Any]] = [["role": "system", "content": plainSystem(req)]]
         messages += req.turns.map { ["role": $0.role.rawValue, "content": $0.text] }
         let body: [String: Any] = ["model": p.model, "stream": true, "messages": messages]
         var headers: [String: String] = [:]
@@ -294,7 +382,7 @@ enum LLM {
         let base = trimmed(p.baseURL.isEmpty ? "https://generativelanguage.googleapis.com" : p.baseURL)
         let model = p.model.hasPrefix("models/") ? String(p.model.dropFirst(7)) : p.model
         let body: [String: Any] = [
-            "systemInstruction": ["parts": [["text": req.system]]],
+            "systemInstruction": ["parts": [["text": plainSystem(req)]]],
             "contents": req.turns.map { ["role": $0.role == .user ? "user" : "model", "parts": [["text": $0.text]]] },
         ]
         let url = "\(base)/v1beta/models/\(model):streamGenerateContent?alt=sse"
@@ -310,7 +398,7 @@ enum LLM {
     // Any command-line tool: prompt on stdin, answer on stdout
     private static func command(_ p: ModelProfile, _ req: LLMRequest,
                                 _ out: AsyncThrowingStream<String, Error>.Continuation) async throws {
-        var prompt = req.system + "\n\n"
+        var prompt = plainSystem(req) + "\n\n"
         if req.turns.count == 1 {
             prompt += req.turns[0].text
         } else {
@@ -381,7 +469,7 @@ enum LLM {
         case .gemini:
             r = URLRequest(url: URL(string: "\(base.isEmpty ? "https://generativelanguage.googleapis.com" : base)/v1beta/models?pageSize=200")!)
             r.setValue(p.apiKey, forHTTPHeaderField: "x-goog-api-key")
-        case .command:
+        case .command, .apple:
             return []
         }
         r.timeoutInterval = 20
@@ -396,5 +484,56 @@ enum LLM {
                 .compactMap { ($0["name"] as? String)?.replacingOccurrences(of: "models/", with: "") }
         }
         return (obj["data"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }.sorted()
+    }
+}
+
+// MARK: - Apple Intelligence
+
+/// The language model built into macOS: free, on this Mac, nothing leaves it. Its context is small
+/// (a few thousand words), so callers send a well-chosen excerpt instead of the whole document.
+enum AppleModel {
+    static var isAvailable: Bool {
+        if case .available = SystemLanguageModel.default.availability { return true }
+        return false
+    }
+
+    static var status: String {
+        switch SystemLanguageModel.default.availability {
+        case .available: return "Ready. Runs on this Mac, free and private."
+        case .unavailable(.deviceNotEligible): return "This Mac doesn't support Apple Intelligence."
+        case .unavailable(.appleIntelligenceNotEnabled): return "Turn on Apple Intelligence in System Settings."
+        case .unavailable(.modelNotReady): return "The model is still downloading. Try again in a while."
+        case .unavailable: return "Apple Intelligence is not available right now."
+        }
+    }
+
+    static func respond(_ req: LLMRequest, _ out: AsyncThrowingStream<String, Error>.Continuation) async throws {
+        guard isAvailable else { throw LLMError(message: status) }
+        var prompt = ""
+        if let doc = req.document { prompt += doc + "\n\n" }
+        if req.turns.count == 1 {
+            prompt += req.turns[0].text
+        } else {
+            for t in req.turns { prompt += (t.role == .user ? "## User\n" : "## Assistant\n") + t.text + "\n\n" }
+            prompt += "## Assistant\n"
+        }
+        let session = LanguageModelSession(instructions: req.system)
+        let options = GenerationOptions(temperature: req.quick ? 0.3 : 0.7,
+                                        maximumResponseTokens: req.quick ? req.maxTokens : nil)
+        var sent = ""
+        do {
+            for try await snapshot in session.streamResponse(to: prompt, options: options) {
+                try Task.checkCancellation()
+                let full = snapshot.content
+                if full.hasPrefix(sent) { out.yield(String(full.dropFirst(sent.count))) }
+                sent = full
+            }
+        } catch let e as LanguageModelSession.GenerationError {
+            switch e {
+            case .exceededContextWindowSize: throw LLMError(message: "Too much text for the on-device model. Select less, or use another model.")
+            case .guardrailViolation: throw LLMError(message: "The on-device model declined this request.")
+            default: throw LLMError(message: e.localizedDescription)
+            }
+        }
     }
 }

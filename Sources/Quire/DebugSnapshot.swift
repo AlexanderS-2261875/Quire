@@ -233,6 +233,10 @@ enum DebugSnapshot {
     }
 
     static func demo(_ ws: Workspace) {
+        if ProcessInfo.processInfo.environment["QUIRE_DEMO"] == "suggest" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { Task { await suggestDemo(ws) } }
+            return
+        }
         if ProcessInfo.processInfo.environment["QUIRE_DEMO"] == "save" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 6) { saveDemo(ws) }
             return
@@ -279,6 +283,67 @@ enum DebugSnapshot {
             view.cacheDisplay(in: view.bounds, to: rep)
             try? rep.representation(using: .png, properties: [:])?
                 .write(to: dir.appendingPathComponent("window\(i)-\(tag).png"))
+        }
+    }
+
+    /// QUIRE_DEMO=suggest: checks where suggestions may appear, then asks the on-device model for one.
+    static func suggestDemo(_ ws: Workspace) async {
+        setvbuf(stdout, nil, _IONBF, 0)
+        func fits(_ t: String) -> Bool { Workspace.suggestionFits(t as NSString, at: (t as NSString).length) }
+        let cases: [(String, Bool)] = [
+            ("\\begin{document}\nThe result is ", true),
+            ("\\begin{document}\nThe result is", false),             // mid-word
+            ("\\begin{document}\nWe have $x + ", false),             // inline math
+            ("\\begin{document}\nWe have $x$ and ", true),
+            ("\\begin{document}\n\\begin{align}\n a &= b ", false),  // display math
+            ("\\begin{document}\n\\begin{align} a \\end{align}\nSo we ", true),
+            ("\\begin{document}\nfirst line\\\\[4pt]\nthen we ", true), // \\[4pt] is not math
+            ("\\begin{document}\n\\[ x = ", false),
+            ("\\begin{document}\n% a comment about ", false),
+            ("\\documentclass{article}\n\\usepackage{amsmath} and ", false), // preamble
+            ("\\begin{document}\nThis is done.", true),
+        ]
+        var ok = 0
+        for (t, want) in cases {
+            let got = fits(t)
+            if got == want { ok += 1 } else { print("SUGGEST FAIL fits", t.debugDescription, "got", got) }
+        }
+        let cleaned = [
+            AIService.cleanSuggestion("is linear. It also holds for", before: "The map "),
+            AIService.cleanSuggestion("The map is linear.", before: "The map "),
+            AIService.cleanSuggestion("so it is", before: "We are done,"),
+            AIService.cleanSuggestion("the main result shows that the formula holds.", before: "In conclusion, the main result shows that "),
+        ]
+        print("SUGGEST fits \(ok)/\(cases.count) cleaned", cleaned)
+        print("SUGGEST apple", AppleModel.status)
+        guard let editor = ws.editor, AppleModel.isAvailable else { return }
+        let ns = editor.string as NSString
+        var loc = ns.range(of: "\\end{document}").location
+        if loc == NSNotFound { loc = ns.length }
+        // type a sentence start just before \end{document}
+        editor.setSelectedRange(NSRange(location: loc, length: 0))
+        editor.insertText("\nIn conclusion, the main result of this paper shows that ", replacementRange: editor.selectedRange())
+        let at = editor.selectedRange().location
+        let ns2 = editor.string as NSString
+        let before = ns2.substring(to: at)
+        let after = ns2.substring(from: at)
+        let profile = ModelProfile(name: "Apple", kind: .apple)
+        let req = AIService.completionRequest(before: before, after: after, outline: ws.outline.map(\.title).joined(separator: "\n"),
+                                              document: before + after, profile: profile)
+        let t0 = Date()
+        do {
+            let raw = try await LLM.complete(profile, req)
+            let s = AIService.cleanSuggestion(raw, before: before)
+            print("SUGGEST raw", raw.debugDescription, "clean", s.debugDescription, String(format: "%.2fs", Date().timeIntervalSince(t0)))
+            editor.showGhost(s, at: at)
+            print("SUGGEST ghost", editor.ghost.debugDescription)
+            try? await Task.sleep(for: .seconds(4))
+            _ = editor.acceptGhostWord()
+            let n = editor.selectedRange().location
+            print("SUGGEST after ⌥Tab:", (editor.string as NSString).substring(with: NSRange(location: at, length: n - at)).debugDescription,
+                  "remaining", editor.ghost.debugDescription)
+        } catch {
+            print("SUGGEST error", error.localizedDescription)
         }
     }
 }

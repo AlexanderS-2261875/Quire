@@ -58,9 +58,9 @@ struct AISettings: View {
                 Text("Use a strong model for writing and review and a fast, cheap one for autocomplete.")
             }
             Section {
-                Toggle("Suggest the next words as you type (Tab to accept)", isOn: $autocomplete)
+                Toggle("Suggest the next words as you type (Tab accepts, ⌥Tab one word)", isOn: $autocomplete)
             } footer: {
-                Text("Sends the text around the cursor to the autocomplete model after a short pause.")
+                Text("After a short pause at the end of a word or sentence. Never inside math or comments. Apple Intelligence runs on this Mac for free; cloud models get the saved document once, cached, plus the text around the cursor.")
             }
         }
         .formStyle(.grouped)
@@ -142,7 +142,13 @@ struct ProfileEditor: View {
                     ForEach(ProviderKind.allCases) { Text($0.label).tag($0) }
                 }
             }
-            if profile.kind == .command {
+            if profile.kind == .apple {
+                Section {
+                    LabeledContent("Status", value: AppleModel.status)
+                } footer: {
+                    Text("Apple's on-device model costs nothing and keeps your text on this Mac. It is fast and good for autocomplete, but sees only a few pages at a time, so Quire sends the passage around the cursor and the outline.")
+                }
+            } else if profile.kind == .command {
                 Section {
                     TextField("Command", text: $profile.command, prompt: Text(#"claude -p --tools """#))
                         .font(.system(.body, design: .monospaced))
@@ -165,6 +171,11 @@ struct ProfileEditor: View {
                             .onSubmit { Keychain.set(key, for: profile.id.uuidString) }
                             .onChange(of: key) { Keychain.set(key, for: profile.id.uuidString) }
                     }
+                    if profile.kind == .openAI {
+                        Toggle("Fill-in-the-middle for autocomplete", isOn: Binding(
+                            get: { profile.usesFillInMiddle }, set: { profile.fillInMiddle = $0 }))
+                            .help("Sends the text before and after the cursor, like code completion. Use with a code model such as qwen2.5-coder.")
+                    }
                 } footer: {
                     Text(footer)
                 }
@@ -186,7 +197,7 @@ struct ProfileEditor: View {
         case .anthropic: "Get a key at console.anthropic.com. Keys are stored in your Keychain."
         case .gemini: "Get a key at aistudio.google.com. Keys are stored in your Keychain."
         case .openAI: "Works with OpenAI, OpenRouter, Mistral, Groq, DeepSeek, Together, Ollama, LM Studio, vLLM and any other OpenAI-compatible server. Local servers need no key."
-        case .command: ""
+        case .command, .apple: ""
         }
     }
 
