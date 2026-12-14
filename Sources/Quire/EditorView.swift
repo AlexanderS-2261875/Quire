@@ -37,6 +37,7 @@ struct EditorView: View {
                 IssuesBar(ws: ws)
             }
             .frame(minWidth: 380, idealWidth: 640)
+            .background(ThickSplitDivider())
 
             if showPreview {
                 PreviewPane(ws: ws).frame(minWidth: 300, idealWidth: 560)
@@ -288,5 +289,25 @@ extension Issue {
         }.joined(separator: "\n")
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+}
+
+/// HSplitView draws a 1 pt divider that is hard to grab. This finds the NSSplitView behind it and
+/// gives it the thick, grabbable divider with a handle in the middle.
+struct ThickSplitDivider: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { Probe() }
+    func updateNSView(_ v: NSView, context: Context) {}
+
+    final class Probe: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            DispatchQueue.main.async { [weak self] in
+                var v = self?.superview
+                while let s = v, !(s is NSSplitView) { v = s.superview }
+                guard let split = v as? NSSplitView, split.isVertical, split.dividerStyle != .paneSplitter else { return }
+                split.dividerStyle = .paneSplitter
+                split.adjustSubviews()
+            }
+        }
     }
 }
