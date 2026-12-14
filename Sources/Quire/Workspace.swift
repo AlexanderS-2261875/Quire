@@ -26,6 +26,7 @@ final class Workspace {
             return false
         }
         compile()
+        if UserDefaults.standard.bool(forKey: "autocomplete"), let p = store.profile(for: .complete) { LLM.warmUp(p) }
         DebugSnapshot.demo(self)
         takePendingLine()
         goToObserver = NotificationCenter.default.addObserver(forName: Self.goToLine, object: nil, queue: .main) { [weak self] _ in

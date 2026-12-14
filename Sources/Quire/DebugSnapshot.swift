@@ -316,7 +316,10 @@ enum DebugSnapshot {
         ]
         print("SUGGEST fits \(ok)/\(cases.count) cleaned", cleaned)
         print("SUGGEST apple", AppleModel.status)
-        guard let editor = ws.editor, AppleModel.isAvailable else { return }
+        let ollama = ProcessInfo.processInfo.environment["QUIRE_OLLAMA_MODEL"]
+        let profile = ollama.map { ModelProfile(name: "Ollama", kind: .openAI, model: $0, baseURL: "http://localhost:11434/v1") }
+            ?? ModelProfile(name: "Apple", kind: .apple)
+        guard let editor = ws.editor, profile.isReady else { return }
         let ns = editor.string as NSString
         var loc = ns.range(of: "\\end{document}").location
         if loc == NSNotFound { loc = ns.length }
@@ -327,13 +330,18 @@ enum DebugSnapshot {
         let ns2 = editor.string as NSString
         let before = ns2.substring(to: at)
         let after = ns2.substring(from: at)
-        let profile = ModelProfile(name: "Apple", kind: .apple)
         let req = AIService.completionRequest(before: before, after: after, outline: ws.outline.map(\.title).joined(separator: "\n"),
                                               document: before + after, profile: profile)
         let t0 = Date()
         do {
+            if ollama != nil { // first call loads the model; time the second one
+                _ = try await LLM.complete(profile, req)
+                print("SUGGEST warm-up", String(format: "%.2fs", Date().timeIntervalSince(t0)))
+            }
+            let t1 = Date()
             let raw = try await LLM.complete(profile, req)
             let s = AIService.cleanSuggestion(raw, before: before)
+            print("SUGGEST time", String(format: "%.2fs", Date().timeIntervalSince(t1)))
             print("SUGGEST raw", raw.debugDescription, "clean", s.debugDescription, String(format: "%.2fs", Date().timeIntervalSince(t0)))
             editor.showGhost(s, at: at)
             print("SUGGEST ghost", editor.ghost.debugDescription)

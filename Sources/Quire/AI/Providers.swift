@@ -33,6 +33,7 @@ struct ModelProfile: Codable, Identifiable, Hashable {
     var fillInMiddle: Bool?
 
     var isLocal: Bool { baseURL.contains("localhost") || baseURL.contains("127.0.0.1") }
+    var isOllama: Bool { kind == .openAI && baseURL.contains(":11434") }
     var usesFillInMiddle: Bool { kind == .openAI && (fillInMiddle ?? isLocal) }
 
     var usesKey: Bool {
@@ -68,7 +69,7 @@ struct ModelProfile: Codable, Identifiable, Hashable {
         ModelProfile(name: "Google Gemini", kind: .gemini, baseURL: "https://generativelanguage.googleapis.com"),
         ModelProfile(name: "OpenRouter", kind: .openAI, baseURL: "https://openrouter.ai/api/v1"),
         ModelProfile(name: "Mistral", kind: .openAI, baseURL: "https://api.mistral.ai/v1"),
-        ModelProfile(name: "Ollama (local)", kind: .openAI, baseURL: "http://localhost:11434/v1"),
+        ModelProfile(name: "Ollama (local)", kind: .openAI, model: "qwen3:30b-a3b-instruct-2507-q4_K_M", baseURL: "http://localhost:11434/v1"),
         ModelProfile(name: "LM Studio (local)", kind: .openAI, baseURL: "http://localhost:1234/v1"),
         ModelProfile(name: "Custom OpenAI-compatible", kind: .openAI, baseURL: "https://"),
         ModelProfile(name: "Custom command", kind: .command, command: "llm"),
@@ -192,10 +193,13 @@ enum LLM {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
+                    let fim = req.fill != nil && profile.usesFillInMiddle ? await supportsInsert(profile) : false
                     switch profile.kind {
                     case .apple: try await AppleModel.respond(req, continuation)
-                    case .openAI where req.fill != nil && profile.usesFillInMiddle:
+                    case .openAI where fim:
                         try await fillInMiddle(profile, req, continuation)
+                    case .openAI where req.quick && profile.isOllama:
+                        try await ollamaChat(profile, req, continuation)
                     case .anthropic: try await anthropic(profile, req, continuation)
                     case .openAI: try await openAI(profile, req, continuation)
                     case .gemini: try await gemini(profile, req, continuation)
@@ -316,6 +320,61 @@ enum LLM {
         return doc + "\n\n" + req.system
     }
 
+    private static func ollamaRoot(_ p: ModelProfile) -> String {
+        let base = trimmed(p.baseURL)
+        return base.hasSuffix("/v1") ? String(base.dropLast(3)) : base
+    }
+
+    /// Which Ollama models can fill in the middle. Chat models like Qwen3 or Gemma can't, and Ollama
+    /// refuses the request, so those get a chat prompt instead. Other servers: trust the profile's switch.
+    private static var insertSupport: [String: Bool] = [:]
+    private static func supportsInsert(_ p: ModelProfile) async -> Bool {
+        guard p.isOllama else { return true }
+        let key = ollamaRoot(p) + "|" + p.model
+        if let known = insertSupport[key] { return known }
+        guard let r = try? post("\(ollamaRoot(p))/api/show", headers: [:], body: ["model": p.model]),
+              let (data, _) = try? await URLSession.shared.data(for: r),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let caps = obj["capabilities"] as? [String] else { return false }
+        let ok = caps.contains("insert")
+        insertSupport[key] = ok
+        return ok
+    }
+
+    /// Ollama's own chat API, for autocomplete: thinking off (Qwen3 and others would think first),
+    /// and the model kept in memory for a while so the next suggestion doesn't wait for a reload.
+    private static func ollamaChat(_ p: ModelProfile, _ req: LLMRequest,
+                                   _ out: AsyncThrowingStream<String, Error>.Continuation) async throws {
+        var messages: [[String: Any]] = [["role": "system", "content": plainSystem(req)]]
+        messages += req.turns.map { ["role": $0.role.rawValue, "content": $0.text] }
+        let body: [String: Any] = [
+            "model": p.model, "messages": messages, "stream": true, "think": false, "keep_alive": "30m",
+            "options": ["temperature": 0.3, "num_predict": req.maxTokens],
+        ]
+        var headers: [String: String] = [:]
+        if !p.apiKey.isEmpty { headers["authorization"] = "Bearer \(p.apiKey)" }
+        let (bytes, response) = try await URLSession.shared.bytes(for: try post("\(ollamaRoot(p))/api/chat", headers: headers, body: body))
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            var b = ""
+            for try await line in bytes.lines { b += line; if b.count > 4000 { break } }
+            throw LLMError(message: "HTTP \(http.statusCode): \(errorMessage(b))")
+        }
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
+            if let e = obj["error"] as? String { throw LLMError(message: e) }
+            if let t = (obj["message"] as? [String: Any])?["content"] as? String { out.yield(t) }
+            if obj["done"] as? Bool == true { break }
+        }
+    }
+
+    /// Loads an Ollama model into memory ahead of time, so the first suggestion doesn't wait for it.
+    static func warmUp(_ p: ModelProfile) {
+        guard p.isOllama, !p.model.isEmpty,
+              let r = try? post("\(ollamaRoot(p))/api/generate", headers: [:], body: ["model": p.model, "keep_alive": "30m"]) else { return }
+        URLSession.shared.dataTask(with: r).resume()
+    }
+
     // Fill-in-the-middle for local models (Ollama, LM Studio, llama.cpp, vLLM)
     private static func fillInMiddle(_ p: ModelProfile, _ req: LLMRequest,
                                      _ out: AsyncThrowingStream<String, Error>.Continuation) async throws {
@@ -326,9 +385,9 @@ enum LLM {
         let stops = ["\n\n", "\\section", "\\subsection", "\\end{document}"]
         if base.contains(":11434") {
             // Ollama's own API applies the model's fill-in-the-middle template
-            let root = base.hasSuffix("/v1") ? String(base.dropLast(3)) : base
+            let root = ollamaRoot(p)
             let body: [String: Any] = [
-                "model": p.model, "prompt": fill.prefix, "suffix": fill.suffix, "stream": true,
+                "model": p.model, "prompt": fill.prefix, "suffix": fill.suffix, "stream": true, "keep_alive": "30m",
                 "options": ["temperature": 0.2, "num_predict": req.maxTokens, "stop": stops],
             ]
             let (bytes, response) = try await URLSession.shared.bytes(for: try post("\(root)/api/generate", headers: headers, body: body))

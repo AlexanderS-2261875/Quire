@@ -29,7 +29,7 @@ Settings → Models. Add as many as you like, then choose which one does writing
 
 - **Apple Intelligence**: the on-device model in macOS 26. Free, private, no key; the default for autocomplete
 - **Anthropic**: Claude Opus 5.5, Sonnet 5.5, Haiku 5.5
-- **OpenAI-compatible**: OpenAI, OpenRouter, Mistral, Groq, DeepSeek, Together, and local servers like **Ollama**, **LM Studio**, vLLM (autocomplete uses fill-in-the-middle there; try `qwen2.5-coder:1.5b`)
+- **OpenAI-compatible**: OpenAI, OpenRouter, Mistral, Groq, DeepSeek, Together, and local servers like **Ollama**, **LM Studio**, vLLM (for autocomplete, `qwen3:30b-a3b-instruct-2507-q4_K_M` is fast and good on a Mac with 32 GB or more; use an Instruct model, not a Thinking one. Models that support it get fill-in-the-middle)
 - **Google Gemini**
 - **Any command-line tool** that reads a prompt on stdin, for example `claude -p` (uses your Claude subscription, no API key), `llm`, `ollama run …`
 

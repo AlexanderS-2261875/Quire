@@ -88,19 +88,19 @@ enum AIService {
         in the language and style of the text. No explanations, no code fences, don't repeat text before the cursor. \
         If nothing sensible fits, reply with nothing.
         """
-        if profile.usesFillInMiddle {
-            var r = LLMRequest(system: "", turns: [], maxTokens: 48, quick: true)
-            r.fill = (String(before.suffix(6000)), String(after.prefix(2000)))
-            return r
-        }
-        if profile.kind == .apple {
+        if profile.kind == .apple || profile.isLocal {
+            // small context (Apple) or no prompt cache (local): outline plus the passage around the cursor
+            let big = profile.isLocal
             let user = """
-            Outline: \(outline.isEmpty ? "(none)" : String(outline.prefix(1200)))
+            Outline: \(outline.isEmpty ? "(none)" : String(outline.prefix(big ? 2000 : 1200)))
 
             Text:
-            \(before.suffix(1800))⟨CURSOR⟩\(after.prefix(300))
+            \(before.suffix(big ? 4000 : 1800))⟨CURSOR⟩\(after.prefix(big ? 800 : 300))
             """
-            return LLMRequest(system: rules, turns: [ChatTurn(role: .user, text: user)], maxTokens: 40, quick: true)
+            var r = LLMRequest(system: rules, turns: [ChatTurn(role: .user, text: user)], maxTokens: 40, quick: true)
+            // models that can fill in the middle get that instead; the chat prompt is the fallback
+            if profile.usesFillInMiddle { r.fill = (String(before.suffix(6000)), String(after.prefix(2000))) }
+            return r
         }
         var r = LLMRequest(system: rules + " The whole document (as last saved) follows for context; the live text around the cursor is in the message.",
                            turns: [ChatTurn(role: .user, text: "\(before.suffix(4000))⟨CURSOR⟩\(after.prefix(1200))")],
@@ -114,6 +114,9 @@ enum AIService {
     /// Cleans a suggestion: no fences, no echo of the text before the cursor, at most one sentence.
     static func cleanSuggestion(_ raw: String, before: String) -> String {
         var s = stripFences(raw).replacingOccurrences(of: "⟨CURSOR⟩", with: "")
+        // reasoning models may still wrap a (possibly empty) thought around the answer
+        if let r = s.range(of: "</think>") { s = String(s[r.upperBound...]) }
+        s = s.replacingOccurrences(of: "<think>", with: "")
         // the model sometimes repeats the end of the text first
         let tail = String(before.suffix(300)).trimmingCharacters(in: .whitespacesAndNewlines)
         let start = s.trimmingCharacters(in: .whitespaces)
