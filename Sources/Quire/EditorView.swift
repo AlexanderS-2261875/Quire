@@ -26,6 +26,13 @@ struct EditorView: View {
                                 .transition(.move(edge: .top).combined(with: .opacity))
                         }
                     }
+                    .overlay(alignment: .top) {
+                        if let c = ws.diskConflict {
+                            DiskConflictBar(ws: ws, conflict: c).frame(maxWidth: 680).padding(14)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                        }
+                    }
+                    .animation(.snappy(duration: 0.22), value: ws.diskConflict == nil)
                     .overlay(alignment: .bottom) {
                         if let edit = ws.inline {
                             InlineEditCard(ws: ws, edit: edit).frame(maxWidth: 760).padding(14)
@@ -51,16 +58,18 @@ struct EditorView: View {
         .focusedSceneValue(\.workspace, ws)
         .onChange(of: fileURL) {
             ws.fileURL = fileURL
+            ws.fileMoved()
             ws.library.open(for: fileURL)
             if let fileURL { RecentStore.shared.note(fileURL) }
             ws.compile()
         }
         .onAppear {
+            ws.resumeWatching()
             if let fileURL { RecentStore.shared.note(fileURL) }
             Welcome.open = { [openWindow] in openWindow(id: Welcome.id) }
         }
         // closing the last document brings the welcome window back
-        .onDisappear { Welcome.showIfNoDocuments() }
+        .onDisappear { ws.stopWatching(); Welcome.showIfNoDocuments() }
         .sheet(isPresented: $ws.showLog) { LogSheet(ws: ws) }
     }
 
@@ -142,6 +151,27 @@ struct PreviewPane: View {
                     .padding(10)
             }
         }
+    }
+}
+
+/// Another program changed the same words the author was typing in.
+struct DiskConflictBar: View {
+    let ws: Workspace
+    let conflict: Workspace.DiskConflict
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.triangle.merge").foregroundStyle(.orange)
+            Text("Another program changed the same \(conflict.count == 1 ? "passage" : "\(conflict.count) passages") as you. You see its version.")
+                .font(.callout).fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            if ws.text == conflict.theirs { Button("Use Mine") { ws.keepMine() } }
+            Button("OK") { ws.diskConflict = nil }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .windowBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator))
+        .shadow(color: .black.opacity(0.12), radius: 10, y: 3)
     }
 }
 

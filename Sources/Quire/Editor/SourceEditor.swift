@@ -69,10 +69,10 @@ struct SourceEditor: NSViewRepresentable {
             scroll.verticalRulerView?.needsDisplay = true
         }
         if !context.coordinator.isEditing, tv.string != text {
-            let sel = tv.selectedRange()
-            tv.string = text
-            tv.setSelectedRange(NSRange(location: min(sel.location, (text as NSString).length), length: 0))
-            context.coordinator.rehighlight(tv)
+            // the document was reverted by the system, e.g. after a change on disk
+            context.coordinator.isReplacing = true
+            workspace.show(text)
+            context.coordinator.isReplacing = false
         }
     }
 
@@ -88,6 +88,8 @@ struct SourceEditor: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: SourceEditor
         var isEditing = false
+        /// The text view is following the document, not the other way round.
+        var isReplacing = false
         var lastFontSize = 0.0
         init(_ parent: SourceEditor) { self.parent = parent }
 
@@ -100,9 +102,11 @@ struct SourceEditor: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard let tv = notification.object as? LaTeXTextView else { return }
             rehighlight(tv)
-            isEditing = true
-            parent.text = tv.string
-            isEditing = false
+            if !isReplacing {
+                isEditing = true
+                parent.text = tv.string
+                isEditing = false
+            }
             tv.enclosingScrollView?.verticalRulerView?.needsDisplay = true
             parent.workspace.textDidChange()
         }

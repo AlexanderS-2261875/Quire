@@ -358,6 +358,76 @@ final class LaTeXTextView: NSTextView {
         }
     }
 
+    /// Turns the text into `new` by replacing only what differs, as one undo step. The caret stays with its text
+    /// and the lines on screen stay where they are. Changed text lights up for a moment.
+    @discardableResult
+    func apply(_ new: String) -> [TextMerge.Edit] {
+        let edits = TextMerge.edits(from: string, to: new)
+        guard !edits.isEmpty, let storage = textStorage, let lm = layoutManager, let tc = textContainer else { return [] }
+        clearGhost()
+        let sel = selectedRange()
+        // the line that must not move: the caret's if it is on screen, else the top one
+        func y(_ i: Int) -> CGFloat {
+            let n = (string as NSString).length
+            if n == 0 || lm.numberOfGlyphs == 0 { return 0 }
+            return lm.lineFragmentRect(forGlyphAt: lm.glyphIndexForCharacter(at: min(i, n - 1)), effectiveRange: nil).minY
+        }
+        let visible = visibleRect
+        let shown = lm.characterRange(forGlyphRange: lm.glyphRange(forBoundingRect: visible, in: tc), actualGlyphRange: nil)
+        let anchor = NSLocationInRange(sel.location, shown) ? sel.location : shown.location
+        let before = y(anchor)
+
+        breakUndoCoalescing()
+        guard shouldChangeText(inRanges: edits.map { NSValue(range: $0.range) }, replacementStrings: edits.map(\.text)) else { return [] }
+        storage.beginEditing()
+        for e in edits.reversed() { storage.replaceCharacters(in: e.range, with: e.text) }
+        storage.endEditing()
+        didChangeText()
+        breakUndoCoalescing()
+
+        let a = TextMerge.map(sel.location, through: edits), b = TextMerge.map(NSMaxRange(sel), through: edits)
+        setSelectedRange(NSRange(location: a, length: max(0, b - a)))
+        lm.ensureLayout(for: tc)
+        if let clip = enclosingScrollView?.contentView, window != nil {
+            let moved = y(TextMerge.map(anchor, through: edits)) - before
+            if abs(moved) > 0.5 {
+                clip.scroll(to: clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: moved)).origin)
+                enclosingScrollView?.reflectScrolledClipView(clip)
+            }
+        }
+        flash(edits)
+        return edits
+    }
+
+    private func flash(_ edits: [TextMerge.Edit]) {
+        var shift = 0
+        let ns = string as NSString
+        var views: [NSView] = []
+        for e in edits.prefix(60) {
+            let r = NSRange(location: e.range.location + shift, length: e.text.utf16.count)
+            shift += e.text.utf16.count - e.range.length
+            guard r.length > 0, NSMaxRange(r) <= ns.length, let lm = layoutManager, let tc = textContainer else { continue }
+            let g = lm.glyphRange(forCharacterRange: r, actualCharacterRange: nil)
+            lm.enumerateEnclosingRects(forGlyphRange: g, withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0), in: tc) { rect, _ in
+                MainActor.assumeIsolated {
+                    let f = rect.offsetBy(dx: self.textContainerOrigin.x, dy: self.textContainerOrigin.y)
+                    guard f.intersects(self.visibleRect) else { return }
+                    let v = PassThroughView(frame: f)
+                    v.wantsLayer = true
+                    v.layer?.cornerRadius = 3
+                    v.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.18).cgColor
+                    views.append(v)
+                }
+            }
+        }
+        for v in views { addSubview(v) }
+        NSAnimationContext.runAnimationGroup { c in
+            c.duration = 1.4
+            c.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            for v in views { v.animator().alphaValue = 0 }
+        } completionHandler: { MainActor.assumeIsolated { for v in views { v.removeFromSuperview() } } }
+    }
+
     func wrapSelection(_ prefix: String, _ suffix: String) {
         let sel = selectedRange()
         let inner = (string as NSString).substring(with: sel)
@@ -431,4 +501,9 @@ final class LaTeXTextView: NSTextView {
         super.viewDidEndLiveResize()
         if ghost != nil { layoutGhost() }
     }
+}
+
+/// A decoration that never takes a click.
+private final class PassThroughView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }

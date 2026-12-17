@@ -207,6 +207,10 @@ enum DebugSnapshot {
         NSApp.activate(ignoringOtherApps: true)
         w.makeKeyAndOrderFront(nil)
         w.makeFirstResponder(tv)
+        if ws.isCompiling { // the first typeset
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { saveDemo(ws) }
+            return
+        }
         let start = ws.pdfVersion
         tv.setSelectedRange(NSRange(location: (tv.string as NSString).length, length: 0))
         tv.insertText("\n% typed\n", replacementRange: tv.selectedRange())
@@ -215,15 +219,11 @@ enum DebugSnapshot {
             doc.autosave(withImplicitCancellability: false) { _ in }
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
                 print("save: 2. autosave typesets nothing:", ws.pdfVersion == start, "edited", doc.isDocumentEdited)
-                let cmdS = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
-                                            windowNumber: w.windowNumber, context: nil, characters: "s",
-                                            charactersIgnoringModifiers: "s", isARepeat: false, keyCode: 1)!
-                let box = EventBox([cmdS])
-                Thread.detachNewThread { Thread.sleep(forTimeInterval: 0.2); box.post(box.events[0]) }
+                doc.save(nil) // what File › Save does; a key event gets lost when the window isn't in front
                 DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
                     print("save: 3. ⌘S typesets once:", ws.pdfVersion == start + 1, "(\(ws.pdfVersion - start))", "edited", doc.isDocumentEdited)
                     let after = ws.pdfVersion
-                    Thread.detachNewThread { Thread.sleep(forTimeInterval: 0.2); box.post(box.events[0]) }
+                    doc.save(nil)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
                         print("save: 4. ⌘S without changes typesets nothing:", ws.pdfVersion == after)
                         exit(0)
@@ -234,6 +234,12 @@ enum DebugSnapshot {
     }
 
     static func demo(_ ws: Workspace) {
+        if ProcessInfo.processInfo.environment["QUIRE_DEMO"] == "disk" {
+            guard !diskDemoStarted else { return }
+            diskDemoStarted = true
+            Task { await diskDemo(ws) }
+            return
+        }
         if ProcessInfo.processInfo.environment["QUIRE_DEMO"] == "ground" {
             Task { await groundDemo(ws) }
             return
@@ -289,6 +295,180 @@ enum DebugSnapshot {
             try? rep.representation(using: .png, properties: [:])?
                 .write(to: dir.appendingPathComponent("window\(i)-\(tag).png"))
         }
+    }
+
+    private static var diskDemoStarted = false
+
+    /// QUIRE_DEMO=disk: other processes change the opened file (use a copy!) while the author reads, types and saves.
+    static func diskDemo(_ ws: Workspace) async {
+        setvbuf(stdout, nil, _IONBF, 0)
+        var ok = 0, bad = 0
+        func check(_ name: String, _ pass: Bool, _ got: @autoclosure () -> Any = "") {
+            print(pass ? "ok  " : "FAIL", name, pass ? "" : got())
+            if pass { ok += 1 } else { bad += 1 }
+        }
+        func sleep(_ s: Double) async { try? await Task.sleep(for: .seconds(s)) }
+
+        // the merge itself, on random texts
+        var rng = SystemRandomNumberGenerator()
+        func line() -> String { (0..<Int.random(in: 0...6, using: &rng)).map { _ in ["de", "het", "aap", "x", "é", "👍", "\\a{b}"].randomElement()! }.joined(separator: " ") + ["\n", "\n", "\r\n"].randomElement()! }
+        func change(_ t: [String]) -> [String] {
+            var t = t
+            for _ in 0..<Int.random(in: 0...4) {
+                let i = Int.random(in: 0...t.count)
+                switch Int.random(in: 0..<3) {
+                case 0: t.insert(line(), at: i)
+                case 1 where i < t.count: t.remove(at: i)
+                default: if i < t.count { t[i] = line() }
+                }
+            }
+            return t
+        }
+        var broken = 0, lost = 0
+        for _ in 0..<4000 {
+            let base = (0..<Int.random(in: 0...12)).map { _ in line() }
+            let a = change(base).joined(), b = change(base).joined(), o = base.joined()
+            let s = NSMutableString(string: o)
+            for e in TextMerge.edits(from: o, to: a).reversed() { s.replaceCharacters(in: e.range, with: e.text) }
+            if s as String != a { broken += 1 }
+            _ = TextMerge.merge(base: o, mine: a, theirs: b)
+            // separate halves must both survive, whole
+            let head = base.map { "h" + $0 }, tail = base.map { "t" + $0 }
+            let h2 = change(head), t2 = change(tail)
+            let m = TextMerge.merge(base: (head + ["midden 1\n", "midden 2\n"] + tail).joined(), mine: (h2 + ["midden 1\n", "midden 2\n"] + tail).joined(),
+                                    theirs: (head + ["midden 1\n", "midden 2\n"] + t2).joined())
+            if m.text != (h2 + ["midden 1\n", "midden 2\n"] + t2).joined() || m.conflicts != 0 { lost += 1 }
+        }
+        check("4000 random edits and merges", broken == 0 && lost == 0, (broken, lost))
+        let long = "Een lange alinea waarin de eerste zin staat. Daarna komt nog een tweede zin over iets anders. En een derde.\n"
+        let m1 = TextMerge.merge(base: long, mine: long.replacingOccurrences(of: "eerste", with: "allereerste"), theirs: long.replacingOccurrences(of: "derde", with: "laatste"))
+        check("same line, different words", m1.conflicts == 0 && m1.text.contains("allereerste") && m1.text.contains("laatste"), m1)
+        let m2 = TextMerge.merge(base: long, mine: long.replacingOccurrences(of: "tweede", with: "mijn"), theirs: long.replacingOccurrences(of: "tweede", with: "hun"))
+        check("same word", m2.conflicts == 1 && m2.text.contains("hun"), m2)
+        let huge = (0..<20000).map { "regel \($0) met wat tekst\n" }.joined()
+        let tt = Date(); _ = TextMerge.edits(from: huge, to: huge.replacingOccurrences(of: "77 met", with: "77 zonder"))
+        print("20000 lines, 200 changes:", String(format: "%.0f ms", Date().timeIntervalSince(tt) * 1000))
+
+        await sleep(4)
+        guard let tv = ws.editor, let w = tv.window, let url = ws.fileURL, let doc = w.windowController?.document as? NSDocument else { print("no document"); return }
+        func disk() -> String { (try? String(contentsOf: url, encoding: .utf8)) ?? "" }
+        func mtime() -> Date? { (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
+        /// Runs Python in another process; `t` is the file's text.
+        func agent(_ code: String, inPlace: Bool = false) async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            let write = inPlace ? "open(f,'w').write(t)" : "open(f+'.tmp','w').write(t); os.replace(f+'.tmp',f)"
+            p.arguments = ["-c", "import sys,os,time\nf=sys.argv[1]\nt=open(f).read()\n\(code)\n" + write, url.path]
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in p.terminationHandler = { _ in c.resume() }; try? p.run() }
+        }
+        func settled(_ test: () -> Bool) async -> Double {
+            let t = Date()
+            while !test(), Date().timeIntervalSince(t) < 5 { try? await Task.sleep(for: .milliseconds(10)) }
+            return Date().timeIntervalSince(t)
+        }
+        func caretLine() -> String { let ns = tv.string as NSString; return ns.substring(with: ns.lineRange(for: tv.selectedRange())) }
+        func type(_ s: String) { for c in s { tv.insertText(String(c), replacementRange: tv.selectedRange()) } }
+        func at(_ s: String) -> NSRange { (tv.string as NSString).range(of: s) }
+
+        // 1. reading: caret and scroll stay, nothing is written back
+        tv.setSelectedRange(NSRange(location: at("MARK60").location + 3, length: 0))
+        tv.scrollRangeToVisible(tv.selectedRange())
+        await sleep(0.3)
+        func caretY() -> CGFloat { tv.firstRect(forCharacterRange: tv.selectedRange(), actualRange: nil).minY }
+        var pdf = ws.pdfVersion
+        let y0 = caretY()
+        await agent("t=t.replace('MARK10 ','MARK10 agent\\n\\nextra alinea\\n\\nnog een ').replace('MARK80','MARK80 ook')")
+        let took = await settled { tv.string == disk() }
+        check("1 replaced file shows up", tv.string == disk() && tv.string.contains("extra alinea"), tv.string.count)
+        print("     after", String(format: "%.2fs", took))
+        let written = mtime()
+        check("1 caret stays in its line", caretLine().hasPrefix("MARK60"), caretLine())
+        check("1 line doesn't jump", abs(caretY() - y0) < 1, caretY() - y0)
+        capture(tag: "reload")
+        await sleep(6)
+        check("1 not marked edited", !doc.isDocumentEdited && !w.isDocumentEdited, (doc.isDocumentEdited, w.isDocumentEdited, doc.hasUnautosavedChanges))
+        check("1 not written back", mtime() == written)
+        check("1 typeset once", ws.pdfVersion == pdf + 1, ws.pdfVersion - pdf)
+
+        // 2. written in place, slowly
+        await agent("t=t.replace('MARK20','MARK20 traag')\nh=open(f,'w'); h.write(t[:200]); h.flush(); time.sleep(0.3)", inPlace: true)
+        _ = await settled { tv.string == disk() }
+        check("2 slow write in place", tv.string == disk() && tv.string.contains("MARK20 traag") && caretLine().hasPrefix("MARK60"), caretLine())
+
+        // 3. unsaved typing elsewhere: both stay, and saving works without a question
+        type("GETYPT ")
+        await agent("t=t.replace('MARK30','MARK30 agent')")
+        _ = await settled { tv.string.contains("MARK30 agent") }
+        check("3 both changes kept", tv.string.contains("GETYPT") && tv.string.contains("MARK30 agent") && ws.diskConflict == nil)
+        type("verder ")
+        check("3 typing goes on in place", tv.string.contains("GETYPT verder "), caretLine())
+        doc.save(nil)
+        await sleep(1.5)
+        check("3 saves without a dialog", w.attachedSheet == nil && NSApp.modalWindow == nil && disk() == tv.string && disk().contains("GETYPT verder") && disk().contains("MARK30 agent"),
+              (w.attachedSheet as Any, NSApp.modalWindow as Any, disk() == tv.string))
+
+        // 4. undo takes the agent's change back
+        await agent("t=t.replace('MARK40','AGENT40')")
+        _ = await settled { tv.string.contains("AGENT40") }
+        await sleep(0.5)
+        tv.undoManager?.undo()
+        check("4 ⌘Z undoes the reload", tv.string.contains("MARK40") && !tv.string.contains("AGENT40"))
+        tv.undoManager?.redo()
+        doc.save(nil)
+        await sleep(1.5)
+
+        // 5. the same words: the file wins, mine is one click away
+        let r = at("MARK50")
+        tv.setSelectedRange(r)
+        tv.insertText("MIJN50", replacementRange: r)
+        await agent("t=t.replace('MARK50','HUN50')")
+        _ = await settled { tv.string.contains("HUN50") }
+        check("5 conflict shows theirs", tv.string.contains("HUN50") && !tv.string.contains("MIJN50") && ws.diskConflict?.count == 1, ws.diskConflict as Any)
+        await sleep(0.5)
+        capture(tag: "conflict")
+        ws.keepMine()
+        check("5 Use Mine", tv.string.contains("MIJN50") && !tv.string.contains("HUN50") && ws.diskConflict == nil)
+        doc.save(nil)
+        await sleep(1.5)
+        check("5 saved mine", disk().contains("MIJN50") && w.attachedSheet == nil)
+
+        // 6. an agent making many edits, the last one undoing the one before
+        pdf = ws.pdfVersion
+        for i in 0..<12 { await agent("t=t.replace('MARK70','MARK70 \(i)')") }
+        await agent("t=t.replace('MARK71','weg')"); await sleep(0.4); await agent("t=t.replace('weg','MARK71')")
+        _ = await settled { tv.string == disk() }
+        await sleep(3)
+        check("6 many quick edits", tv.string == disk() && tv.string.contains("MARK70 11 10") && tv.string.contains("MARK71"))
+        check("6 few typesets", (1...3).contains(ws.pdfVersion - pdf), ws.pdfVersion - pdf)
+
+        // 7. typing and saving non-stop while an agent edits: nobody's work is lost
+        tv.setSelectedRange(NSRange(location: at("MARK65").location, length: 0))
+        var typed = ""
+        for i in 0..<60 {
+            let s = "w\(i) "
+            type(s); typed += s
+            if i % 10 == 4 { doc.save(nil) }
+            if i % 15 == 7 { await agent("t=t.replace('MARK8\(i / 15)','MARK8\(i / 15) tijdens')") }
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+        await sleep(0.5)
+        doc.save(nil)
+        await sleep(2)
+        check("7 typing stays whole", tv.string.contains(typed + "MARK65"), caretLine())
+        check("7 agent's edits stay", (0..<4).allSatisfy { tv.string.contains("MARK8\($0) tijdens") } && disk() == tv.string && w.attachedSheet == nil,
+              ((0..<4).map { tv.string.contains("MARK8\($0) tijdens") }, disk() == tv.string, w.attachedSheet as Any))
+
+        // 8. a chapter changes: the PDF follows
+        pdf = ws.pdfVersion
+        try? "Nieuwe tekst van de agent.\n".write(to: url.deletingLastPathComponent().appendingPathComponent("deel/hoofdstuk.tex"), atomically: true, encoding: .utf8)
+        await sleep(4)
+        check("8 chapter typesets", ws.pdfVersion == pdf + 1, ws.pdfVersion - pdf)
+        // 9. other files in the folder don't
+        try? "x".write(to: url.deletingLastPathComponent().appendingPathComponent("los.txt"), atomically: true, encoding: .utf8)
+        await sleep(2.5)
+        check("9 unrelated file doesn't", ws.pdfVersion == pdf + 1)
+        print("DISK", ok, "ok", bad, "failed")
+        print("GROUND DONE")
     }
 
     /// QUIRE_DEMO=ground: style, sources and checks on the open document, with the real writing and review models.

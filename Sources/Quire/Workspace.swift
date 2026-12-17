@@ -18,6 +18,20 @@ final class Workspace {
         editor = tv
         text = tv.string
         library.open(for: fileURL)
+        diskText = text
+        diskDate = fileURL.flatMap(Self.modified)
+        watchFiles()
+        Self.all.add(self)
+        SaveHook.install()
+        SaveHook.willSave = { doc, asked in
+            for ws in Self.all.allObjects where ws.document === doc {
+                ws.catchUp()
+                if asked { ws.authorSaves() }
+            }
+        }
+        activeObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.checkDisk(after: 0) } // for disks that don't report changes
+        }
         tv.labelProvider = { [weak self] in self?.labels ?? [] }
         tv.citationProvider = { [weak self] in self?.citationKeys() ?? [] }
         tv.onEscape = { [weak self] in
@@ -44,7 +58,7 @@ final class Workspace {
         text = editor.string
         version += 1
         if !findings.isEmpty { refreshMarks() }
-        scheduleGhostCompletion()
+        if !isReloading { scheduleGhostCompletion() }
     }
 
     func selectionDidChange() {
@@ -182,21 +196,22 @@ final class Workspace {
         return name.isEmpty ? nil : dir.appendingPathComponent(name).standardizedFileURL
     }
 
-    /// Some document was written to disk. Typeset this one if it was this document, it changed since the
-    /// last typeset, and it was a real save (⌘S): an autosave leaves the document marked as edited.
+    /// Some document was written to disk, by a save or an autosave.
     private func documentWritten(_ written: String?) {
-        if let written, written == editor?.string { savedText = written }
-        guard UserDefaults.standard.object(forKey: "typesetOnSave") as? Bool ?? true,
-              let editor, written == editor.string, version != compiledVersion else { return }
-        let doc = editor.window?.windowController?.document as? NSDocument
-            ?? fileURL.flatMap { NSDocumentController.shared.document(for: $0) }
+        guard let written else { return }
+        if written == editor?.string { savedText = written }
+        ownWrites = ownWrites.suffix(3) + [(written, Date())]
+    }
+
+    /// ⌘S: typeset once the file is written, if anything changed since the last time. Autosaves don't come here.
+    private func authorSaves() {
+        guard UserDefaults.standard.object(forKey: "typesetOnSave") as? Bool ?? true, version != compiledVersion else { return }
         saveCheck?.cancel()
         saveCheck = Task { [weak self] in
-            // the edited flag is cleared once the write finishes
             for _ in 0..<30 {
                 try? await Task.sleep(for: .milliseconds(100))
                 guard !Task.isCancelled, let self else { return }
-                if doc?.isDocumentEdited == false {
+                if document?.isDocumentEdited == false {
                     if version != compiledVersion { compile() }
                     return
                 }
@@ -204,8 +219,207 @@ final class Workspace {
         }
     }
 
+    // MARK: Changes on disk by other programs
+
+    /// What the file held when Quire last read or wrote it: the common ancestor for merging.
+    @ObservationIgnored private var diskText = ""
+    @ObservationIgnored private var diskDate: Date?
+    private static let all = NSHashTable<Workspace>.weakObjects()
+    private var document: NSDocument? {
+        editor?.window?.windowController?.document as? NSDocument ?? fileURL.flatMap { NSDocumentController.shared.document(for: $0) }
+    }
+    /// Texts Quire just wrote itself, so its own saves aren't taken for someone else's.
+    @ObservationIgnored private var ownWrites: [(text: String, date: Date)] = []
+    @ObservationIgnored private var isReloading = false
+    @ObservationIgnored private var watcher: FolderWatcher?
+    @ObservationIgnored private var activeObserver: NSObjectProtocol?
+    @ObservationIgnored private var diskCheck: Task<Void, Never>?
+    @ObservationIgnored private var outsideCompile: Task<Void, Never>?
+    /// Local files the last typeset read: chapters, styles, images, bibliographies.
+    @ObservationIgnored private var inputs: Set<String> = []
+
+    /// Shown when someone else changed the very words the author was changing.
+    struct DiskConflict { var count: Int; var mine: String; var theirs: String }
+    var diskConflict: DiskConflict?
+
+    func fileMoved() {
+        diskText = editor?.string ?? text
+        diskDate = fileURL.flatMap(Self.modified)
+        inputs = []
+        watchFiles()
+    }
+
+    func resumeWatching() { if editor != nil { watchFiles() } }
+
+    func stopWatching() {
+        watcher?.stop()
+        diskCheck?.cancel()
+        outsideCompile?.cancel()
+        if let o = activeObserver { NotificationCenter.default.removeObserver(o); activeObserver = nil }
+    }
+
+    private func watchFiles() {
+        guard let fileURL else { watcher?.stop(); return }
+        if watcher == nil { watcher = FolderWatcher { [weak self] in self?.changedOnDisk($0) } }
+        let own = FolderWatcher.realPath(fileURL)
+        watcher?.watch(([own] + inputs).map { ($0 as NSString).deletingLastPathComponent })
+    }
+
+    private func changedOnDisk(_ paths: [String]) {
+        guard let fileURL else { return }
+        if paths.contains(FolderWatcher.realPath(fileURL)) { checkDisk(after: 80) }
+        // a chapter open in another Quire window typesets when it is saved there
+        let open = Set(NSDocumentController.shared.documents.compactMap(\.fileURL).map(FolderWatcher.realPath))
+        if paths.contains(where: { inputs.contains($0) && !open.contains($0) }) { typesetAfterOutsideChange(always: true) }
+    }
+
+    /// Waits for the writer to finish, then takes over what changed.
+    private func checkDisk(after ms: Int) {
+        guard fileURL != nil else { return }
+        diskCheck?.cancel()
+        diskCheck = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(ms))
+            for attempt in 0..<20 {
+                guard !Task.isCancelled, let self, let fileURL = self.fileURL, let editor = self.editor else { return }
+                let date = Self.modified(fileURL)
+                guard let date, let data = try? Data(contentsOf: fileURL) else {
+                    // being replaced right now
+                    try? await Task.sleep(for: .milliseconds(100))
+                    continue
+                }
+                let disk = String(decoding: data, as: UTF8.self)
+                // … or the author is composing an accent or a Chinese character
+                if (isPartial(disk) && attempt < 6) || editor.hasMarkedText() || Self.modified(fileURL) != date {
+                    try? await Task.sleep(for: .milliseconds(150))
+                    continue
+                }
+                takeOver(disk, date: date)
+                return
+            }
+        }
+    }
+
+    /// The file is about to be saved: first take in what another program wrote in the last moment.
+    private func catchUp() {
+        guard let fileURL, let editor, !editor.hasMarkedText(), let date = Self.modified(fileURL), date != diskDate,
+              let data = try? Data(contentsOf: fileURL) else { return }
+        let disk = String(decoding: data, as: UTF8.self)
+        if !isPartial(disk) { takeOver(disk, date: date) }
+    }
+
+    /// Cut short compared with before: probably still being written.
+    private func isPartial(_ disk: String) -> Bool {
+        let n = disk.utf16.count, was = diskText.utf16.count
+        return n < was && (n * 2 < was || diskText.hasPrefix(disk))
+    }
+
+    private static func modified(_ url: URL) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+    }
+
+    private func takeOver(_ disk: String, date: Date) {
+        guard let editor else { return }
+        let doc = document
+        diskDate = date
+        let mine = editor.string
+        if disk == mine || disk == diskText {
+            diskText = disk
+            doc?.fileModificationDate = date
+            return
+        }
+        // our own save, while the author already typed on. Used up once seen: if someone puts that text back later, it counts
+        ownWrites.removeAll { $0.date.timeIntervalSinceNow < -10 }
+        if let i = ownWrites.lastIndex(where: { $0.text == disk }) {
+            ownWrites.removeSubrange(...i)
+            diskText = disk
+            return
+        }
+        ownWrites = []
+        let base = diskText
+        let clean = mine == base
+        let merged = TextMerge.merge(base: base, mine: mine, theirs: disk)
+        diskText = disk
+        show(merged.text)
+        diskConflict = merged.conflicts == 0 ? nil
+            : DiskConflict(count: merged.conflicts, mine: TextMerge.merge(base: base, mine: mine, theirs: disk, preferMine: true).text, theirs: merged.text)
+        // the document now builds on this version: no “changed by another application” on the next save
+        doc?.fileModificationDate = date
+        if merged.text == disk {
+            savedText = disk
+            // SwiftUI counts the change a little later, so clear it after that too
+            doc?.updateChangeCount(.changeCleared)
+            Task { [weak self] in
+                for ms in [0, 50, 200, 500, 1500] {
+                    try? await Task.sleep(for: .milliseconds(ms))
+                    guard let self, self.editor?.string == disk, diskText == disk else { return }
+                    if doc?.isDocumentEdited == true { doc?.updateChangeCount(.changeCleared) }
+                }
+            }
+            if clean { typesetAfterOutsideChange(always: false) }
+        }
+    }
+
+    /// Changes only what differs, so the caret, the scroll position and undo survive.
+    func show(_ new: String) {
+        guard let editor else { return }
+        isReloading = true
+        let edits = editor.apply(new)
+        isReloading = false
+        guard !edits.isEmpty else { return }
+        if let r = inline?.range {
+            let a = TextMerge.map(r.location, through: edits), b = TextMerge.map(NSMaxRange(r), through: edits)
+            inline?.range = NSRange(location: a, length: max(0, b - a))
+        }
+        refreshMarks()
+    }
+
+    func keepMine() {
+        guard let c = diskConflict, let editor else { return }
+        // only if nothing was typed since; otherwise ⌘Z is the way back
+        if editor.string == c.theirs { show(c.mine) }
+        diskConflict = nil
+    }
+
+    /// Typesets once an agent pauses between its edits.
+    private func typesetAfterOutsideChange(always: Bool) {
+        guard UserDefaults.standard.object(forKey: "typesetOnSave") as? Bool ?? true else { return }
+        outsideCompile?.cancel()
+        outsideCompile = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(700))
+            guard !Task.isCancelled, let self, always || version != compiledVersion else { return }
+            compile()
+        }
+    }
+
+    /// The project's own files that TeX read, from the list latexmk keeps.
+    private func readInputs(job: String?) {
+        guard let job, let fileURL else { return }
+        let cache = Compiler.cacheDir(for: fileURL, untitledID: untitledID)
+        let dir = (rootFile ?? fileURL).deletingLastPathComponent()
+        let own = FolderWatcher.realPath(fileURL), cachePath = FolderWatcher.realPath(cache)
+        Task {
+            let found = await Task.detached { () -> Set<String> in
+                var out = Set<String>()
+                for line in ((try? String(contentsOf: cache.appendingPathComponent("\(job).fls"), encoding: .utf8)) ?? "").split(separator: "\n")
+                where line.hasPrefix("INPUT ") {
+                    let p = String(line.dropFirst(6))
+                    if p.contains("/texmf") || p.contains("/texlive/") { continue }
+                    out.insert(FolderWatcher.realPath(p.hasPrefix("/") ? URL(fileURLWithPath: p) : dir.appendingPathComponent(p)))
+                }
+                // bibtex and biber read the .bib files, not TeX
+                let db = (try? String(contentsOf: cache.appendingPathComponent("\(job).fdb_latexmk"), encoding: .utf8)) ?? ""
+                for f in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+                where f.pathExtension == "bib" && db.contains(f.lastPathComponent) { out.insert(FolderWatcher.realPath(f)) }
+                return out
+            }.value
+            inputs = found.filter { $0 != own && !$0.hasPrefix(cachePath) }
+            watchFiles()
+        }
+    }
+
     func compile() {
         saveCheck?.cancel()
+        outsideCompile?.cancel()
         let root = rootFile
         if let root, let fileURL, let doc = NSDocumentController.shared.document(for: fileURL), doc.isDocumentEdited {
             // the main file reads this one from disk: save it first
@@ -236,6 +450,7 @@ final class Workspace {
             result = r
             compiledSource = root ?? Compiler.cacheDir(for: fileURL, untitledID: untitledID)
                 .appendingPathComponent("\(fileURL?.deletingPathExtension().lastPathComponent ?? "untitled").tex")
+            readInputs(job: (root ?? fileURL)?.deletingPathExtension().lastPathComponent)
             if let pdf = r.pdfURL {
                 pdfURL = pdf
                 pdfVersion += 1

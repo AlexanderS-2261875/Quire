@@ -23,6 +23,10 @@ A native LaTeX editor for macOS, with AI that writes, edits, reviews and fixes a
 | **Fix with AI** | Sends the compile error plus the surrounding lines and proposes a minimal fix as a diff. |
 | **Autocomplete** | Optional ghost text when you pause at the end of a word or sentence (never in math or comments). Tab accepts, ⌥Tab takes one word, Esc dismisses. Free and on-device with Apple Intelligence; local code models get fill-in-the-middle; cloud models get the saved document as a cached prefix. |
 
+### Always the latest version
+
+When another program changes the open file (an agent in a terminal, git, another editor), Quire shows it within a fraction of a second. Only the changed words are replaced: the caret, scroll position and undo stay, and the changes light up briefly. Unsaved typing is merged with the change. If both touched the same words you see the file's version, with *Use Mine* to take yours back. The PDF follows once the changes pause, also when a chapter, style, image or .bib file it uses changes.
+
 ### Your voice, real facts
 
 - **Writing style** (Settings → Writing): add texts you wrote yourself and press *Learn My Style*. Every AI request then carries your style guide, your own rules and the sample passages closest to the text. No training needed, and it works with any model.
@@ -58,6 +62,7 @@ Open files with right-click → **Open With → Quire**, or `open -a Quire paper
 `sample/` has a paper (with a `.bib`) and two broken files for checking error handling.
 
 - `QUIRE_SNAPSHOT_DIR=/dir` writes PNGs of each window a few seconds after launch. Add `QUIRE_DEMO=ai` to fill the AI views with sample content.
+- `QUIRE_DEMO=disk` on a copy of a document with paragraphs MARK10–MARK99 and `deel/hoofdstuk.tex` tests changes by other processes while typing and saving.
 - `QUIRE_DEMO=ground` with `QUIRE_DATA_DIR`, `QUIRE_ASK` and optionally `QUIRE_SAMPLES` tests style, sources and checks on the opened file with the real models.
 - `QUIRE_AI_TEST=file.tex` runs a review and an edit with the review model, prints the results and quits. Set `QUIRE_AI_KIND` and `QUIRE_AI_BASE` to point it at another provider or a mock server.
 
