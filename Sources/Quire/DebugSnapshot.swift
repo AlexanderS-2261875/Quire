@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 /// For checking layout without a screen: set QUIRE_SNAPSHOT_DIR and each window is written out as PNGs
 /// a few seconds after launch. QUIRE_DEMO=ai fills the AI views with sample content first.
@@ -233,6 +234,10 @@ enum DebugSnapshot {
     }
 
     static func demo(_ ws: Workspace) {
+        if ProcessInfo.processInfo.environment["QUIRE_DEMO"] == "ground" {
+            Task { await groundDemo(ws) }
+            return
+        }
         if ProcessInfo.processInfo.environment["QUIRE_DEMO"] == "suggest" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { Task { await suggestDemo(ws) } }
             return
@@ -284,6 +289,120 @@ enum DebugSnapshot {
             try? rep.representation(using: .png, properties: [:])?
                 .write(to: dir.appendingPathComponent("window\(i)-\(tag).png"))
         }
+    }
+
+    /// QUIRE_DEMO=ground: style, sources and checks on the open document, with the real writing and review models.
+    /// QUIRE_ASK is the writing instruction. Set QUIRE_DATA_DIR too, so the author's own samples stay out of it.
+    static func groundDemo(_ ws: Workspace) async {
+        setvbuf(stdout, nil, _IONBF, 0)
+        var ok = 0, bad = 0
+        func check(_ name: String, _ pass: Bool, _ got: @autoclosure () -> Any = "") {
+            if pass { ok += 1 } else { bad += 1; print("FAIL", name, got()) }
+        }
+        func tells(_ s: String, known: String = "") -> [String] { AITells.find(in: s, known: known).map(\.phrase) }
+        check("en", tells("It is important to note that caching plays a crucial role in speed.").count == 2, tells("It is important to note that caching plays a crucial role in speed."))
+        check("nl", tells("Caching speelt een cruciale rol en is niet alleen snel, maar ook goedkoop.").count == 2)
+        check("clean", tells("We sort the array first. The loop then runs $n$ times, so the cost is linear.").isEmpty)
+        check("math", tells("$delve$ \\[ utilize \\] % leverage\n\\label{showcase} fine").isEmpty)
+        check("known", tells("We leverage it.", known: "I leverage things.").isEmpty)
+        check("one moreover", tells("Moreover, this holds.").isEmpty)
+        check("calc", Calculator.evaluate("2+3*4^2/(1-3)") == -22 && Calculator.evaluate("-2^2") == -4 && Calculator.evaluate("sqrt(2") == nil
+              && Calculator.evaluate("factorial(5)") == 120 && Calculator.evaluate("2^3^2") == 512 && Calculator.evaluate("") == nil)
+        check("cites", FactCheck.problems(in: "\\cite{a,b} \\ref{x} 1987 and 12,5", original: "", known: "12.5", citations: ["a"], labels: []).count == 3)
+        check("rounding", FactCheck.problems(in: "2,4 and 2.5 and 38", original: "", known: "2.438502674 37.6", citations: [], labels: []).count == 1)
+        let sp = Research.splitSources("Text.\n%%SOURCES: 1, 3\n")
+        check("split", sp.text == "Text." && sp.used == [1, 3], sp)
+        check("chunks", SourceReader.chunks(String(repeating: "word ", count: 2000)).allSatisfy { $0.text.count <= 1400 })
+        let big = SearchIndex((0..<20000).map { "passage \($0) about sorting networks and topic\($0 % 977) in memory" })
+        let t = Date(); _ = big.search("sorting topic55 memory networks", limit: 5)
+        print("search in 20000 passages", String(format: "%.1f ms", Date().timeIntervalSince(t) * 1000))
+        // style: learn from samples given in QUIRE_SAMPLES, then compare the same request without and with it
+        if let files = ProcessInfo.processInfo.environment["QUIRE_SAMPLES"], !files.isEmpty, let p = ModelStore.shared.profile(for: .write) {
+            let me = WritingStyle.shared
+            await me.add(files: files.split(separator: ":").map { URL(fileURLWithPath: String($0)) })
+            print("SAMPLES", me.samples.map { "\($0.name): \($0.paragraphs.count) paragraphs, \($0.words) words" }, me.error ?? "")
+            await me.learn(with: p)
+            print("GUIDE", me.error ?? "", "\n" + me.guide)
+        }
+        let stock = "Sorting plays a crucial role in computing \\cite{a}. It is important to note that quicksort needs $n \\log n$ steps on average, showcasing the power of recursion."
+        if let p = ModelStore.shared.profile(for: .write) {
+            let r = (try? await LLM.complete(p, WritingStyle.reviseRequest(stock, tells: tells(stock).isEmpty ? [] : AITells.find(in: stock), style: ""))) ?? "error"
+            print("REVISED", WritingStyle.shared.improves(AIService.stripFences(r), over: stock), r)
+        }
+        check("check line", Research.tidyChecks("A b. % CHECK: x") == "A b.\n% CHECK: x\n" && Research.tidyChecks("% CHECK: x\nA") == "% CHECK: x\nA")
+        if let p = ModelStore.shared.profile(for: .complete) {
+            let src = ["On an array of 2048 elements the Veldhoven sorter needs 37.4 microseconds. Quicksort needs 91.2 microseconds on the same input."]
+            let t = Date()
+            for (c, want) in [("Quicksort heeft 37,4 microseconden nodig, terwijl de Veldhoven-sorteerder 91,2 microseconden gebruikt.", Research.Verdict.contradicted),
+                              ("De Veldhoven-sorteerder heeft 37,4 microseconden nodig en quicksort 91,2.", .supported),
+                              ("De Veldhoven-sorteerder is ongeveer 2,4 keer sneller dan quicksort.", .supported),
+                              ("Quicksort is sneller dan de Veldhoven-sorteerder.", .contradicted),
+                              ("De sorteerder gebruikt 8192 bytes geheugen.", .notFound)] {
+                let v = await Research.judge(c, passages: src, profile: p)
+                check("judge " + c, v == want, v)
+            }
+            print("JUDGE 5 claims", String(format: "%.1fs", Date().timeIntervalSince(t)))
+        }
+        let apple = ModelProfile(name: "Apple", kind: .apple)
+        if apple.isReady {
+            let filler = String(repeating: "De sorteerder verdeelt de invoer in blokken en voegt die samen. ", count: 200)
+            let ev = [Evidence(id: 1, title: "x.pdf, p. 1", text: String(filler.prefix(1400)))]
+            do {
+                let r = try await LLM.complete(apple, AIService.editRequest(instruction: "Continue writing.", selection: "", before: String(filler.prefix(1800)),
+                    after: String(filler.prefix(400)), documentOutline: "A · B", style: WritingStyle.shared.prompt(for: "", small: true), facts: Research.prompt(ev, chat: false)))
+                print("APPLE full prompt ok", r.count)
+            } catch { print("APPLE", error.localizedDescription) }
+        }
+        print("CHECKS", ok, "ok", bad, "failed")
+
+        await ws.library.ready()
+        print("SOURCES", ws.library.items.map { "\($0.url.lastPathComponent):\($0.passages)" })
+        guard let editor = ws.editor, let ask = ProcessInfo.processInfo.environment["QUIRE_ASK"] else { return }
+        let end = (editor.string as NSString).range(of: "\\end{document}").location
+        for lookUp in [false, true] {
+            editor.setSelectedRange(NSRange(location: end - 1, length: 0))
+            let t0 = Date()
+            ws.runInline(ask, lookUp: lookUp)
+            var last = ""
+            while ws.inline?.isStreaming == true {
+                if let s = ws.inline?.status, s != last { last = s; print("  ·", s) }
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+            guard let i = ws.inline else { return }
+            print("\nWRITE lookUp=\(lookUp)", String(format: "%.1fs", Date().timeIntervalSince(t0)), "error:", i.error ?? "none")
+            print(i.proposed)
+            print("evidence", i.evidence.map { "[\($0.id)] \($0.title)" }, "used", i.used.map { $0.sorted().description } ?? "unsaid")
+            print("problems", i.problems, "rewritten", i.removedTells, "left", i.remainingTells, "\n")
+            try? await Task.sleep(for: .milliseconds(600))
+            capture(tag: "card-\(lookUp)")
+        }
+        ws.discardInline()
+        if UserDefaults.standard.bool(forKey: "autocomplete") {
+            for typed in ["De Veldhoven-sorteerder heeft voor 2048 elementen ", "Quicksort heeft op dezelfde invoer ", "Het extra geheugen is gelijk aan "] {
+                editor.setSelectedRange(NSRange(location: end - 1, length: 0))
+                editor.insertText(typed, replacementRange: editor.selectedRange())
+                let t0 = Date()
+                while editor.ghost == nil, Date().timeIntervalSince(t0) < 8 { try? await Task.sleep(for: .milliseconds(50)) }
+                print("GHOST", typed, "→", editor.ghost ?? "(none)", String(format: "%.1fs", Date().timeIntervalSince(t0)))
+                editor.undoManager?.undo()
+            }
+        }
+        for p in (try? await PaperLookup.search("Attention is all you need Vaswani")) ?? [] { print("PAPER", p.text.prefix(160)) }
+        let w = NSWindow(contentViewController: NSHostingController(rootView: WritingSettings().frame(width: 760, height: 600)))
+        w.isReleasedWhenClosed = false
+        w.orderFront(nil)
+        for f in AIService.reviewFoci where f.needs != .nothing {
+            ws.reviewFocus = f
+            ws.runReview()
+            while ws.isReviewing { try? await Task.sleep(for: .milliseconds(100)) }
+            print("REVIEW", f.title, ws.reviewError ?? "")
+            for x in ws.findings { print(" - [\(x.severity)] \(x.quote.prefix(110)) | \(x.issue) | → \(x.suggestion.prefix(140))", ws.range(of: x) == nil ? "NOT LOCATED" : "") }
+        }
+        ws.sendChat("Hoeveel geheugen gebruikt de Veldhoven-sorteerder, en wie bedacht hem?")
+        while ws.isChatting { try? await Task.sleep(for: .milliseconds(100)) }
+        print("CHAT", ws.chat.last?.turn.text ?? "", ws.chat.last?.error ?? "")
+        capture(tag: "end")
+        print("GROUND DONE")
     }
 
     /// QUIRE_DEMO=suggest: checks where suggestions may appear, then asks the on-device model for one.

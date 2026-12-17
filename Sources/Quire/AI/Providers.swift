@@ -578,7 +578,7 @@ enum AppleModel {
         }
         let session = LanguageModelSession(instructions: req.system)
         let options = GenerationOptions(temperature: req.quick ? 0.3 : 0.7,
-                                        maximumResponseTokens: req.quick ? req.maxTokens : nil)
+                                        maximumResponseTokens: min(req.maxTokens, 1000)) // the answer shares the small context
         var sent = ""
         do {
             for try await snapshot in session.streamResponse(to: prompt, options: options) {

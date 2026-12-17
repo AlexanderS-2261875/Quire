@@ -26,7 +26,7 @@ struct InlineAIBar: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(AIService.quickActions.filter { ws.hasSelection || !$0.needsSelection }) { a in
-                        Button { ws.runInline(a.instruction) } label: {
+                        Button { ws.runInline(a.instruction, lookUp: a.looksUp, styled: a.styled) } label: {
                             Label(a.title, systemImage: a.symbol).font(.callout)
                         }
                         .buttonStyle(.bordered)
@@ -66,7 +66,10 @@ struct InlineEditCard: View {
                 Image(systemName: "sparkles").foregroundStyle(.tint)
                 Text(edit.instruction).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.tail)
                 Spacer()
-                if edit.isStreaming { ProgressView().controlSize(.small) }
+                if edit.isStreaming {
+                    if let s = edit.status { Text(s).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }
+                    ProgressView().controlSize(.small)
+                }
                 if !edit.original.isEmpty && !edit.isStreaming {
                     Picker("", selection: $showDiff) {
                         Text("Changes").tag(true)
@@ -84,7 +87,7 @@ struct InlineEditCard: View {
                     if showDiff && !edit.original.isEmpty && !edit.isStreaming {
                         Text(DiffText.attributed(old: edit.original, new: edit.proposed))
                     } else {
-                        Text(edit.proposed.isEmpty && edit.isStreaming ? "Writing…" : edit.proposed)
+                        Text(edit.proposed.isEmpty && edit.isStreaming ? (edit.status ?? "Writing…") : edit.proposed)
                             .foregroundStyle(edit.proposed.isEmpty ? .secondary : .primary)
                     }
                 }
@@ -94,6 +97,7 @@ struct InlineEditCard: View {
             }
             .frame(maxHeight: 260)
             .fixedSize(horizontal: false, vertical: true)
+            EditChecks(edit: edit)
             HStack {
                 Button("Discard", role: .cancel) { ws.discardInline() }
                     .keyboardShortcut(.cancelAction)

@@ -10,13 +10,18 @@ struct AIPanel: View {
             Picker("", selection: $tab) {
                 Label("Review", systemImage: "checklist").tag("review")
                 Label("Chat", systemImage: "bubble.left.and.text.bubble.right").tag("chat")
+                Label("Sources", systemImage: "books.vertical").tag("sources")
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             Divider()
-            if tab == "chat" { ChatView(ws: ws) } else { ReviewView(ws: ws) }
+            switch tab {
+            case "chat": ChatView(ws: ws)
+            case "sources": SourcesView(ws: ws)
+            default: ReviewView(ws: ws)
+            }
         }
         .frame(minWidth: 300)
     }
@@ -177,6 +182,11 @@ struct ChatView: View {
                 HStack(spacing: 10) {
                     Toggle("Document", isOn: $ws.chatIncludesDocument).toggleStyle(.checkbox).font(.caption)
                         .help("Send the whole document as context")
+                    Toggle("Sources", isOn: $ws.chatUsesSources).toggleStyle(.checkbox).font(.caption)
+                        .help("Search your sources before answering")
+                    Spacer()
+                }
+                HStack(spacing: 10) {
                     if ws.hasSelection { Label("Selection", systemImage: "text.cursor").font(.caption).foregroundStyle(.secondary) }
                     Spacer()
                     ModelMenu(role: .write)
@@ -218,13 +228,21 @@ struct ChatBubble: View {
             }
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                if entry.turn.text.isEmpty && entry.error == nil { ProgressView().controlSize(.small) }
+                if entry.turn.text.isEmpty && entry.error == nil {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        if let s = entry.status { Text(s).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                    }
+                }
                 ForEach(Array(Self.segments(entry.turn.text).enumerated()), id: \.offset) { _, seg in
                     if seg.isCode {
                         CodeBlock(ws: ws, code: seg.text)
                     } else {
                         Text(Self.markdown(seg.text)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     }
+                }
+                if !entry.turn.text.isEmpty {
+                    EvidenceList(evidence: entry.evidence, used: Set(entry.evidence.map(\.id).filter { entry.turn.text.contains("[\($0)]") }))
                 }
                 if let e = entry.error {
                     Label(e, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red).font(.callout)

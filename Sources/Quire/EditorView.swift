@@ -51,6 +51,7 @@ struct EditorView: View {
         .focusedSceneValue(\.workspace, ws)
         .onChange(of: fileURL) {
             ws.fileURL = fileURL
+            ws.library.open(for: fileURL)
             if let fileURL { RecentStore.shared.note(fileURL) }
             ws.compile()
         }

@@ -23,6 +23,13 @@ A native LaTeX editor for macOS, with AI that writes, edits, reviews and fixes a
 | **Fix with AI** | Sends the compile error plus the surrounding lines and proposes a minimal fix as a diff. |
 | **Autocomplete** | Optional ghost text when you pause at the end of a word or sentence (never in math or comments). Tab accepts, ⌥Tab takes one word, Esc dismisses. Free and on-device with Apple Intelligence; local code models get fill-in-the-middle; cloud models get the saved document as a cached prefix. |
 
+### Your voice, real facts
+
+- **Writing style** (Settings → Writing): add texts you wrote yourself and press *Learn My Style*. Every AI request then carries your style guide, your own rules and the sample passages closest to the text. No training needed, and it works with any model.
+- **No AI-speak**: stock phrases (English and Dutch) are found by pattern, not by a model. The AI rewrites them before you see the result, unless you use them in your own texts. Review has a *Sounds like AI* focus for text you already have.
+- **Sources** (AI panel → Sources): PDFs, Word, LaTeX, Markdown, text and .bib files, or whole folders, per project. The AI searches them before writing, can read pages, search the document, calculate, and optionally find papers on Crossref (off by default; only search words are sent). Everything else stays on the Mac, unless you use a cloud model.
+- **Checks**: each edit shows the passages it is based on and warns about figures that appear nowhere, sentences the sources contradict, and unknown \cite or \ref keys. Review has *Facts against my sources*.
+
 ### Any model
 
 Settings → Models. Add as many as you like, then choose which one does writing, review and autocomplete:
@@ -51,6 +58,7 @@ Open files with right-click → **Open With → Quire**, or `open -a Quire paper
 `sample/` has a paper (with a `.bib`) and two broken files for checking error handling.
 
 - `QUIRE_SNAPSHOT_DIR=/dir` writes PNGs of each window a few seconds after launch. Add `QUIRE_DEMO=ai` to fill the AI views with sample content.
+- `QUIRE_DEMO=ground` with `QUIRE_DATA_DIR`, `QUIRE_ASK` and optionally `QUIRE_SAMPLES` tests style, sources and checks on the opened file with the real models.
 - `QUIRE_AI_TEST=file.tex` runs a review and an edit with the review model, prints the results and quits. Set `QUIRE_AI_KIND` and `QUIRE_AI_BASE` to point it at another provider or a mock server.
 
 ## License

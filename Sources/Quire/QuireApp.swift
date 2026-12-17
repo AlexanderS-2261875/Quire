@@ -66,6 +66,11 @@ struct QuireApp: App {
                     .keyboardShortcut("r", modifiers: [.command, .shift])
                 Button("Chat") { showAI = true; UserDefaults.standard.set("chat", forKey: "aiTab") }
                     .keyboardShortcut("l", modifiers: [.command, .option])
+                Button("Sources") { showAI = true; UserDefaults.standard.set("sources", forKey: "aiTab") }
+                Button("Use This Document as a Writing Sample") {
+                    if let ws { WritingStyle.shared.add(text: ws.text, isLaTeX: true, name: ws.fileName) }
+                }
+                .disabled(ws == nil)
                 Divider()
                 Toggle("Autocomplete as You Type", isOn: $autocomplete)
                 Toggle("Show AI Panel", isOn: $showAI).keyboardShortcut("i", modifiers: [.command, .option])

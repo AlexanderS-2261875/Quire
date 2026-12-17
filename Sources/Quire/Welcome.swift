@@ -35,6 +35,7 @@ final class RecentStore {
     }
 
     func note(_ url: URL) {
+        guard ProcessInfo.processInfo.environment["QUIRE_DATA_DIR"] == nil else { return } // a test run
         guard url.isFileURL else { return }
         let path = url.standardizedFileURL.path
         let pinned = entries.first { $0.path == path }?.pinned ?? false

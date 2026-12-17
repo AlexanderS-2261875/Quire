@@ -5,9 +5,10 @@ struct SettingsView: View {
         TabView {
             Tab("Models", systemImage: "cpu") { ModelsSettings() }
             Tab("AI", systemImage: "sparkles") { AISettings() }
+            Tab("Writing", systemImage: "text.quote") { WritingSettings() }
             Tab("Editor", systemImage: "character.cursor.ibeam") { EditorSettings() }
         }
-        .frame(width: 760, height: 520)
+        .frame(width: 760, height: 600)
     }
 }
 
