@@ -12,12 +12,17 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Quire"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 
-if [[ ! -f build/AppIcon.icns ]]; then
-  swift scripts/make-icon.swift build/AppIcon.iconset
-  iconutil -c icns build/AppIcon.iconset -o build/AppIcon.icns
-  rm -rf build/AppIcon.iconset
+# Resources/AppIcon.icon is an Icon Composer document; actool (from Xcode) turns it into
+# Assets.car (Liquid Glass, dark and tinted looks) plus a flat AppIcon.icns.
+ICON=build/icon
+if [[ ! -f $ICON/Assets.car || ! -f $ICON/AppIcon.icns || -n "$(find Resources/AppIcon.icon -newer $ICON/Assets.car)" ]]; then
+  rm -rf "$ICON"
+  mkdir -p "$ICON"
+  xcrun actool Resources/AppIcon.icon --compile "$ICON" --app-icon AppIcon \
+    --platform macosx --target-device mac --minimum-deployment-target 26.0 \
+    --output-partial-info-plist "$ICON/partial.plist" --errors --warnings
 fi
-cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+cp "$ICON/Assets.car" "$ICON/AppIcon.icns" "$APP/Contents/Resources/"
 
 codesign --force --sign - "$APP"
 echo "Built $APP"

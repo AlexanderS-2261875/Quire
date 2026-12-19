@@ -48,7 +48,7 @@ Settings → Models. Add as many as you like, then choose which one does writing
 
 ## Install
 
-Requires macOS 26 and a TeX distribution ([MacTeX](https://tug.org/mactex/) or BasicTeX).
+Requires macOS 26 and a TeX distribution ([MacTeX](https://tug.org/mactex/) or BasicTeX). Building needs Xcode, which compiles the icon (`Resources/AppIcon.icon`, editable in Icon Composer).
 
 ```sh
 ./build.sh            # → build/Quire.app
